@@ -78,34 +78,6 @@ Download the latest version for your platform from the [Releases page](https://g
 
 ---
 
-## Plugins & Extensibility
-
-YTM supports a plugin architecture for extending functionality and customization.
-
-### Available Plugins
-
-Plugin documentation and available extensions will be listed here as they become available.
-
-### Plugin Development
-
-Interested in developing plugins for YTM? Check the plugin development documentation for:
-- Plugin API reference
-- Development guidelines
-- Example plugins
-- Contribution process
-
----
-
-## Platform Support
-
-| Platform | Status | Architecture | Package Format |
-|----------|--------|--------------|----------------|
-| Windows 10/11 | ✅ Supported | x64, ARM64 | `.exe`, `.zip` |
-| Linux (Ubuntu/Debian) | ✅ Supported | x64, ARM64 | `.deb`, `.AppImage` |
-| Linux (Fedora/RHEL) | ✅ Supported | x64, ARM64 | `.rpm`, `.AppImage` |
-
----
-
 ## Building from Source
 
 For developers wanting to build from source or contribute to development:
@@ -136,48 +108,6 @@ pnpm start
 
 Contributions are welcome and encouraged. Please follow these guidelines:
 
-### Development Workflow
-
-1. Fork the repository
-2. Create a feature branch: `git checkout -b feat/feature-name`
-3. Commit changes with clear messages
-4. Push to your fork: `git push origin feat/feature-name`
-5. Open a Pull Request with detailed description
-
-### Commit Convention
-
-Follow conventional commits for consistency:
-- `feat:` New features
-- `fix:` Bug fixes
-- `docs:` Documentation updates
-- `style:` Code style changes
-- `refactor:` Code refactoring
-- `test:` Test additions/updates
-- `chore:` Maintenance tasks
-
-### Code Style
-
-- Follow existing code patterns
-- Write clear, self-documenting code
-- Add comments for complex logic
-- Test thoroughly before submitting
-
----
-
-## Roadmap
-
-**In Development**
-- [ ] Better Searchbar
-- [ ] Additional platform package formats
-- [ ] Expanded plugin API
-- [ ] Advanced playback features
-
-**Planned Features**
-- [ ] Custom Media Controls
-- [ ] Custom keyboard shortcuts
-- [ ] Discord Rich Presence integration
-- [ ] Downloading Songs
-
 ---
 
 ## Support & Feedback
@@ -205,15 +135,6 @@ Have an idea? Open a feature request with:
 
 ---
 
-## Technical Stack
-
-- **Framework:** Electron
-- **Language:** JavaScript/TypeScript
-- **Package Manager:** pnpm
-- **Build Tool:** electron-builder
-- **Testing:** [Framework TBD]
-
----
 
 ## License
 
@@ -241,6 +162,6 @@ YTM is an unofficial, third-party desktop client for YouTube Music. This project
 
 **[Download](https://github.com/MosesCommitsFraud/YTM/releases) • [Documentation](https://github.com/MosesCommitsFraud/YTM/wiki) • [Issues](https://github.com/MosesCommitsFraud/YTM/issues)**
 
-Made with ❤️ (i literally just wanted a desktop app)
+(i literally just wanted a desktop app for youtube)
 
 </div>
