@@ -1,7 +1,8 @@
-"""Exportiert das gewählte App-Icon (Runde 4, S2) für die App.
+"""Exportiert das gewählte App-Icon (Runde 4, S2) und seine dunkle Variante (Runde 5, D1).
 
-Ab 48 px das volle Icon, bei 32 px und kleiner die Kleinform. Schreibt nach crates/ytm/resources/:
-die beiden SVGs, PNGs je Größe und eine .ico mit allen Größen (PNG-kodiert).
+Ab 48 px das volle Icon, bei 32 px und kleiner die Kleinform. Schreibt je Variante nach
+crates/ytm/resources/: zwei SVGs, PNGs je Größe und eine .ico mit allen Größen (PNG-kodiert).
+Die Exe bettet nur das helle app-icon.ico ein (siehe resources/app.rc).
 
     python design/app-icon/export_final.py
 """
@@ -14,7 +15,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from build_round1 import PAPER
+from build_round1 import DARK, PAPER
 from build_round4 import MAIN, SMALL
 
 HERE = Path(__file__).parent
@@ -25,7 +26,7 @@ SMALL_MAX = 32
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 
 
-def tile(name: str, content: str) -> str:
+def tile(name: str, content: str, bg: str = PAPER) -> str:
     """Wie die Kachel der Konzeptblätter, aber randlos: sie füllt die ganze Fläche.
 
     Die Konzeptkacheln lassen 8 px Luft rundherum; auf dunklem Grund wirkt das als dunkler Rand.
@@ -36,7 +37,7 @@ def tile(name: str, content: str) -> str:
   <title>YTM – {name}</title>
   <defs><clipPath id="t"><rect width="256" height="256" rx="{56 * k:.1f}"/></clipPath></defs>
   <g clip-path="url(#t)">
-    <rect width="256" height="256" fill="{PAPER}"/>
+    <rect width="256" height="256" fill="{bg}"/>
     <g transform="translate(128 128) scale({k:.4f}) translate(-128 -128)">{content}</g>
   </g>
 </svg>
@@ -87,19 +88,31 @@ def write_ico(path: Path, images: dict[int, Image.Image]) -> None:
     path.write_bytes(struct.pack("<HHH", 0, 1, len(images)) + b"".join(entries) + b"".join(blobs))
 
 
-def main() -> None:
-    OUT.mkdir(parents=True, exist_ok=True)
-    full, small = tile("App-Icon", MAIN), tile("App-Icon, Kleinform", SMALL)
-    (OUT / "app-icon.svg").write_text(full, encoding="utf-8", newline="\n")
-    (OUT / "app-icon-small.svg").write_text(small, encoding="utf-8", newline="\n")
+# Dateiname, Titel, Kachelfarbe. Die dunkle Variante behält die Stifte unverändert (D1).
+VARIANTS = (
+    ("app-icon", "App-Icon", PAPER),
+    ("app-icon-dark", "App-Icon, dunkel", DARK),
+)
+
+
+def export(stem: str, name: str, bg: str) -> None:
+    full, small = tile(name, MAIN, bg), tile(f"{name}, Kleinform", SMALL, bg)
+    (OUT / f"{stem}.svg").write_text(full, encoding="utf-8", newline="\n")
+    (OUT / f"{stem}-small.svg").write_text(small, encoding="utf-8", newline="\n")
 
     images = render({s: small if s <= SMALL_MAX else full for s in SIZES})
-    png_dir = OUT / "app-icon"
+    png_dir = OUT / stem
     png_dir.mkdir(exist_ok=True)
     for size, img in images.items():
         img.save(png_dir / f"{size}.png")
-    write_ico(OUT / "app-icon.ico", images)
-    print(f"{len(images)} Größen nach {OUT}")
+    write_ico(OUT / f"{stem}.ico", images)
+
+
+def main() -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    for stem, name, bg in VARIANTS:
+        export(stem, name, bg)
+    print(f"{len(VARIANTS)} Varianten in {len(SIZES)} Größen nach {OUT}")
 
 
 if __name__ == "__main__":
