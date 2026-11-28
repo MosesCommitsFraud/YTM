@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img">
+  <title>YTM – Welle (App-Icon)</title>
+  <defs><clipPath id="t"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath></defs>
+  <g clip-path="url(#t)">
+    <rect x="8" y="8" width="240" height="240" fill="#f6efe2"/>
+    <g transform="translate(-7 -7)"><path d="M48 128 C60 128 62 96 76 96 C92 96 92 168 110 168 C128 168 126 84 146 84 C164 84 164 152 180 152 C194 152 196 128 208 128" fill="none" stroke="#3e63dd" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/></g><g transform="translate(0 0)"><path d="M48 128 C60 128 62 96 76 96 C92 96 92 168 110 168 C128 168 126 84 146 84 C164 84 164 152 180 152 C194 152 196 128 208 128" fill="none" stroke="#e5484d" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/></g><g transform="translate(7 7)"><path d="M48 128 C60 128 62 96 76 96 C92 96 92 168 110 168 C128 168 126 84 146 84 C164 84 164 152 180 152 C194 152 196 128 208 128" fill="none" stroke="#f5a524" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/></g>
+  </g>
+</svg>

@@ -1,0 +1,2 @@
+// Resource 1 is the icon GPUI loads for every window (and Explorer shows for the exe).
+1 ICON "app-icon.ico"
