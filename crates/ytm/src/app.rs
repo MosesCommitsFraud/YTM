@@ -11,18 +11,21 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::{ScrollableElement as _, Scrollbar},
     slider::{Slider, SliderEvent, SliderState},
+    switch::Switch,
     spinner::Spinner,
 };
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Selectable as _;
 use serde_json::Value;
 
 use crate::api::{self, Collection, CollectionKind, CollectionPage, LikeStatus, Lyrics, SearchResults, Shelf, ShelfItem, Track};
 use crate::bridge::{self, Bridge, BridgeEvent, PlayerState};
 use crate::media::{MediaCommand, SystemMedia};
 use crate::palette as p;
-use crate::settings::{Repeat, SavedWindow, Settings};
+use crate::discord::{Discord, Presence};
+use crate::settings::{Repeat, SavedWindow, Session, Settings};
 use crate::updater::{self, Release};
 use futures::StreamExt as _;
 
@@ -33,6 +36,7 @@ enum Route {
     Search(String),
     Library,
     Collection(Collection),
+    Settings,
 }
 
 /// A list of songs as shown on one page, with what clicking them should do.
@@ -168,6 +172,17 @@ pub struct YtmApp {
     update: UpdateState,
     _update_task: Task<()>,
     _save_window_task: Task<()>,
+    discord: Option<Discord>,
+    /// What Discord last heard: song, paused, and when the song (virtually) started.
+    discord_sent: Option<(String, bool, f64)>,
+    /// Where to continue the restored song once it is loaded.
+    resume_at: Option<f64>,
+    /// Between "sign out" and the music page coming back.
+    signing_out: bool,
+    /// The song the app last told the page to play, and when.
+    play_requested: Option<(String, std::time::Instant)>,
+    /// A song the page started on its own, while the app looks up its details.
+    adopting: Option<String>,
 }
 
 impl YtmApp {
@@ -239,7 +254,14 @@ impl YtmApp {
             }),
         ];
 
-        Self {
+        let session = Session::load();
+        let mut subscriptions = subscriptions;
+        subscriptions.push(cx.on_app_quit(|this, _| {
+            this.save_session();
+            async {}
+        }));
+
+        let mut this = Self {
             bridge,
             route: Route::Home,
             back_stack: Vec::new(),
@@ -273,6 +295,12 @@ impl YtmApp {
             update: UpdateState::Idle,
             _update_task: Task::ready(()),
             _save_window_task: Task::ready(()),
+            discord: None,
+            discord_sent: None,
+            resume_at: None,
+            signing_out: false,
+            play_requested: None,
+            adopting: None,
             like: None,
             progress,
             volume,
@@ -286,7 +314,112 @@ impl YtmApp {
             _collection_task: Task::ready(()),
             _notice_task: Task::ready(()),
             _subscriptions: subscriptions,
+        };
+        this.restore_session(session);
+        if this.settings.discord {
+            this.discord = Some(Discord::start());
         }
+        this
+    }
+
+    fn restore_session(&mut self, session: Session) {
+        let Some(index) = session.index.filter(|i| *i < session.queue.len()) else { return };
+        self.queue = Rc::new(session.queue);
+        self.queue_index = Some(index);
+        self.queue_source = if session.radio {
+            QueueSource::Radio
+        } else {
+            QueueSource::List { playlist_id: session.playlist_id }
+        };
+        self.player.time = session.position;
+        self.resume_at = Some(session.position).filter(|p| *p > 1.);
+    }
+
+    fn save_session(&self) {
+        // The self-test plays songs nobody chose; keep the user's session.
+        if self.selftest.is_some() {
+            return;
+        }
+        let (playlist_id, radio) = match &self.queue_source {
+            QueueSource::List { playlist_id } => (playlist_id.clone(), false),
+            QueueSource::Radio => (None, true),
+        };
+        Session {
+            queue: (*self.queue).clone(),
+            index: self.queue_index,
+            playlist_id,
+            radio,
+            position: self.player.time,
+        }
+        .save();
+    }
+
+    /// Whether the page has the current song loaded, or only the app remembers it.
+    fn song_loaded(&self) -> bool {
+        self.current().is_some_and(|t| self.player.video_id.as_deref() == Some(t.video_id.as_str()))
+    }
+
+    fn set_discord(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.discord = enabled;
+        self.settings.save();
+        self.discord = enabled.then(Discord::start);
+        self.discord_sent = None;
+        cx.notify();
+    }
+
+    fn set_auto_update(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.auto_update = enabled;
+        self.settings.save();
+        if enabled {
+            self.watch_for_updates(cx);
+        } else {
+            self._update_task = Task::ready(());
+        }
+        cx.notify();
+    }
+
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.signing_out = true;
+        self.signed_in = false;
+        self.library = Load::Idle;
+        self.bridge.update(cx, |b, cx| b.load(bridge::LOGOUT_URL, cx));
+        self.show_notice("Abmelden …", cx);
+    }
+
+    /// Discord hears about a new song, pause/resume, and seeks; not every tick.
+    fn report_to_discord(&mut self) {
+        let Some(discord) = self.discord.as_mut() else { return };
+        let track = self.queue.get(self.queue_index.unwrap_or(usize::MAX)).cloned();
+        let playing = !self.player.paused && !self.player.ad;
+        let Some(track) = track.filter(|_| playing && self.player.duration > 0.) else {
+            if self.discord_sent.as_ref().is_some_and(|(_, paused, _)| !paused) || self.discord_sent.is_none() {
+                discord.set(None);
+                self.discord_sent = Some((String::new(), true, 0.));
+            }
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.);
+        let started = now - self.player.time;
+        let unchanged = self
+            .discord_sent
+            .as_ref()
+            .is_some_and(|(id, paused, at)| *id == track.video_id && !paused && (at - started).abs() < 3.);
+        if unchanged {
+            return;
+        }
+        discord.set(Some(Presence {
+            video_id: track.video_id.clone(),
+            title: track.title.clone(),
+            artists: track.artists.clone(),
+            album: track.album.clone(),
+            cover_url: track.thumbnail.clone(),
+            position: self.player.time,
+            duration: self.player.duration,
+        }));
+        self.discord_sent = Some((track.video_id, false, started));
     }
 
     // ---- bridge ----------------------------------------------------------
@@ -304,6 +437,7 @@ impl YtmApp {
             BridgeEvent::Ready { logged_in } => {
                 log::info!("music page ready, signed in: {logged_in}");
                 let first_load = !self.page_ready;
+                self.signing_out = false;
                 let changed = *logged_in != self.signed_in;
                 self.page_ready = true;
                 self.signed_in = *logged_in;
@@ -315,7 +449,7 @@ impl YtmApp {
                     self.load_home(cx);
                     self.load_library(cx);
                 }
-                if first_load && std::env::var_os("YTM_NO_UPDATE").is_none() {
+                if first_load && self.settings.auto_update && std::env::var_os("YTM_NO_UPDATE").is_none() {
                     self.watch_for_updates(cx);
                 }
                 if first_load {
@@ -346,6 +480,14 @@ impl YtmApp {
                 let volume = self.player.volume;
                 self.bridge.update(cx, |b, cx| b.set_volume(volume, cx));
             }
+            BridgeEvent::ForeignPage { host } if self.signing_out => {
+                log::info!("signing out via {host}");
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(1500)).await;
+                    this.update(cx, |this, cx| this.bridge.update(cx, |b, cx| b.load(bridge::HOME_URL, cx))).ok();
+                })
+                .detach();
+            }
             BridgeEvent::ForeignPage { host } => {
                 log::info!("page left music.youtube.com: {host}");
                 if self.overlay.is_none() {
@@ -368,12 +510,21 @@ impl YtmApp {
                     self.bridge.update(cx, |b, cx| b.seek(target, cx));
                 }
                 self.player = state.clone();
+                if let Some(position) = self.resume_at {
+                    if self.song_loaded() && state.duration > 0. && !state.ad {
+                        self.resume_at = None;
+                        self.bridge.update(cx, |b, cx| b.seek(position, cx));
+                    }
+                }
+                self.follow_page(cx);
                 self.report_to_system(cx);
+                self.report_to_discord();
                 if self.seeking.is_none() {
                     let fraction = if state.duration > 0. { (state.time / state.duration) as f32 } else { 0. };
                     self.progress.update(cx, |s, cx| s.set_value(fraction, window, cx));
                 }
             }
+            BridgeEvent::Ended if self.resume_at.is_some() => {}
             BridgeEvent::Ended => {
                 log::info!("song ended, queue position {:?} of {}", self.queue_index, self.queue.len());
                 if self.settings.repeat == Repeat::One {
@@ -524,7 +675,11 @@ impl YtmApp {
             let result = request.await;
             this.update(cx, |this, cx| {
                 this.library = match result {
-                    Ok(value) => Load::Ready(Rc::new(api::parse_library_playlists(&value))),
+                    Ok(value) => {
+                        let list = api::parse_library_playlists(&value);
+                        log::info!("library: {} playlists", list.len());
+                        Load::Ready(Rc::new(list))
+                    }
                     Err(err) => Load::Failed(err.to_string()),
                 };
                 cx.notify();
@@ -556,6 +711,7 @@ impl YtmApp {
             Route::Search(query) => self.run_search(query, cx),
             Route::Collection(collection) => self.load_collection(collection, cx),
             Route::Library => self.load_library(cx),
+            Route::Settings => {}
             Route::Explore => {
                 if !matches!(self.explore, Load::Ready(_)) {
                     self.load_explore(cx);
@@ -577,6 +733,11 @@ impl YtmApp {
                 this.search = match result {
                     Ok(results) => {
                         log::info!("search: {} songs, {} collections", results.tracks.len(), results.collections.len());
+                        let own_page = match std::env::var("YTM_SELFTEST_KIND").as_deref() {
+                            Ok("liked") => Some(liked_songs()),
+                            Ok("history") => Some(history()),
+                            _ => None,
+                        };
                         if this.selftest.is_some() {
                             for t in results.tracks.iter().take(3) {
                                 log::info!("  song {} | {} | {:?} | {:?}", t.title, t.artists, t.album, t.duration);
@@ -584,7 +745,9 @@ impl YtmApp {
                             for c in results.collections.iter().take(3) {
                                 log::info!("  collection {} | {} | {:?}", c.title, c.subtitle, c.kind);
                             }
-                            if let Some(first) = results.tracks.first().cloned() {
+                            // Signed in, every played song lands in the account's history.
+                            let play = std::env::var_os("YTM_SELFTEST_NOPLAY").is_none();
+                            if let Some(first) = results.tracks.first().cloned().filter(|_| play) {
                                 this.play_radio(first, cx);
                             }
                             let wanted = match std::env::var("YTM_SELFTEST_KIND").as_deref() {
@@ -592,7 +755,9 @@ impl YtmApp {
                                 Ok("artist") => CollectionKind::Artist,
                                 _ => CollectionKind::Album,
                             };
-                            if let Some(c) = results.collections.iter().find(|c| c.kind == wanted).cloned() {
+                            if let Some(page) = own_page {
+                                this.load_collection(page, cx);
+                            } else if let Some(c) = results.collections.iter().find(|c| c.kind == wanted).cloned() {
                                 this.load_collection(c, cx);
                             }
                         }
@@ -626,6 +791,9 @@ impl YtmApp {
                         }
                         if page.thumbnail.is_none() {
                             page.thumbnail = collection.thumbnail.clone();
+                        }
+                        if page.subtitle.is_empty() {
+                            page.subtitle = collection.subtitle.clone();
                         }
                         log::info!(
                             "collection '{}': {} tracks, subtitle '{}', shelves {:?}",
@@ -860,6 +1028,15 @@ impl YtmApp {
     }
 
     fn play_current(&mut self, cx: &mut Context<Self>) {
+        self.start_current(true, cx);
+    }
+
+    /// Takes on a song the page already plays: everything `play_current` does but loading it.
+    fn adopt_current(&mut self, cx: &mut Context<Self>) {
+        self.start_current(false, cx);
+    }
+
+    fn start_current(&mut self, load: bool, cx: &mut Context<Self>) {
         let Some(track) = self.current().cloned() else { return };
         let playlist_id = match &self.queue_source {
             QueueSource::List { playlist_id } => playlist_id.clone(),
@@ -867,8 +1044,12 @@ impl YtmApp {
         };
         self.like = None;
         self.lyrics = Load::Loading;
-        self.player.time = 0.;
-        self.bridge.update(cx, |b, cx| b.play(&track.video_id, playlist_id.as_deref(), cx));
+        self.save_session();
+        if load {
+            self.player.time = 0.;
+            self.play_requested = Some((track.video_id.clone(), std::time::Instant::now()));
+            self.bridge.update(cx, |b, cx| b.play(&track.video_id, playlist_id.as_deref(), cx));
+        }
 
         // The up-next answer carries the like status and, for single songs, the radio.
         let request = self.request(api::next_request(&track.video_id, playlist_id.as_deref()), cx);
@@ -899,6 +1080,78 @@ impl YtmApp {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Signed in, the page moves on to the next song by itself, gaplessly and without an
+    /// "ended" event. Follow it when it matches the queue, otherwise put the queue's song back.
+    fn follow_page(&mut self, cx: &mut Context<Self>) {
+        if self.player.ad || self.resume_at.is_some() {
+            return;
+        }
+        let Some(page_id) = self.player.video_id.clone() else { return };
+        let (Some(index), Some(current)) = (self.queue_index, self.current().map(|t| t.video_id.clone())) else {
+            return;
+        };
+        if page_id == current {
+            self.play_requested = None;
+            return;
+        }
+        // The app's own request may still be on its way.
+        if self
+            .play_requested
+            .as_ref()
+            .is_some_and(|(id, at)| *id == current && at.elapsed() < Duration::from_secs(8))
+        {
+            return;
+        }
+        if self.settings.repeat == Repeat::One {
+            self.play_current(cx);
+            return;
+        }
+        if let Some(position) = self.queue.iter().position(|t| t.video_id == page_id) {
+            log::info!("the page moved on to queue entry {position}; following");
+            self.queue_index = Some(position);
+            self.adopt_current(cx);
+            return;
+        }
+        if index + 1 < self.queue.len() {
+            log::info!("the page started {page_id}, which is not next in the queue; playing the queue's song");
+            self.queue_index = Some(index + 1);
+            self.play_current(cx);
+            return;
+        }
+        if self.settings.repeat == Repeat::All {
+            self.queue_index = Some(0);
+            self.play_current(cx);
+            return;
+        }
+        // The queue is over and YouTube Music's autoplay goes on: keep that song in the queue.
+        if self.adopting.as_deref() == Some(page_id.as_str()) {
+            return;
+        }
+        self.adopting = Some(page_id.clone());
+        let request = self.request(api::next_request(&page_id, None), cx);
+        cx.spawn(async move |this, cx| {
+            let found = request
+                .await
+                .ok()
+                .and_then(|value| api::parse_next(&value).tracks.into_iter().find(|t| t.video_id == page_id));
+            this.update(cx, |this, cx| {
+                this.adopting = None;
+                let Some(track) = found else { return };
+                if this.player.video_id.as_deref() != Some(track.video_id.as_str()) {
+                    return;
+                }
+                log::info!("autoplay continues with {}", track.title);
+                let mut queue = (*this.queue).clone();
+                queue.push(track);
+                this.queue_index = Some(queue.len() - 1);
+                this.queue = Rc::new(queue);
+                this.adopt_current(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn load_lyrics(&mut self, video_id: String, browse_id: Option<String>, cx: &mut Context<Self>) {
@@ -1110,6 +1363,11 @@ impl YtmApp {
         if self.current().is_none() {
             return;
         }
+        if !self.song_loaded() && self.player.video_id.is_none() {
+            // A song restored from the last session: load it now and continue where it was.
+            self.play_current(cx);
+            return;
+        }
         self.player.paused = !self.player.paused;
         self.bridge.update(cx, |b, cx| b.toggle(cx));
         cx.notify();
@@ -1141,6 +1399,30 @@ impl YtmApp {
             self.queue_index = Some(index);
             self.play_current(cx);
         }
+    }
+
+    fn remove_from_queue(&mut self, index: usize, cx: &mut Context<Self>) {
+        if Some(index) == self.queue_index || index >= self.queue.len() {
+            return;
+        }
+        let mut queue = (*self.queue).clone();
+        queue.remove(index);
+        if let Some(current) = self.queue_index.filter(|current| *current > index) {
+            self.queue_index = Some(current - 1);
+        }
+        self.queue = Rc::new(queue);
+        self.unshuffled = None;
+        cx.notify();
+    }
+
+    /// Drops everything after the current song.
+    fn clear_upcoming(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.queue_index else { return };
+        let mut queue = (*self.queue).clone();
+        queue.truncate(index + 1);
+        self.queue = Rc::new(queue);
+        self.unshuffled = None;
+        cx.notify();
     }
 
     fn add_to_queue(&mut self, track: Track, cx: &mut Context<Self>) {
@@ -1355,7 +1637,10 @@ impl YtmApp {
                     .p_3()
                     .border_t_1()
                     .border_color(p::border())
-                    .child(if self.signed_in {
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(if self.signed_in {
                         div()
                             .flex()
                             .items_center()
@@ -1363,7 +1648,7 @@ impl YtmApp {
                             .text_xs()
                             .text_color(p::muted())
                             .child(div().size(px(6.)).rounded_full().bg(rgb(0x4ade80)))
-                            .child("Mit YouTube Music verbunden")
+                            .child("Verbunden")
                             .into_any_element()
                     } else {
                         Button::new("sign-in")
@@ -1375,7 +1660,16 @@ impl YtmApp {
                             .disabled(!self.page_ready)
                             .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))
                             .into_any_element()
-                    }),
+                    }))
+                    .child(
+                        Button::new("open-settings")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings)
+                            .tooltip("Einstellungen")
+                            .when(self.route == Route::Settings, |b| b.selected(true))
+                            .on_click(cx.listener(|this, _, _, cx| this.navigate(Route::Settings, cx))),
+                    ),
             )
     }
 
@@ -1465,6 +1759,7 @@ impl YtmApp {
             Route::Explore => self.render_explore(cx),
             Route::Search(query) => self.render_search(query, cx),
             Route::Library => self.render_library(cx),
+            Route::Settings => self.render_settings(cx),
             Route::Collection(_) => match &self.collection {
                 Load::Failed(err) => error_view(err),
                 _ => loading(),
@@ -1524,6 +1819,93 @@ impl YtmApp {
             Load::Failed(err) => error_view(err),
             _ => loading(),
         }
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let row = |title: &'static str, hint: &'static str, control: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .py_3()
+                .border_b_1()
+                .border_color(p::border())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_sm().text_color(p::text()).child(title))
+                        .child(div().text_xs().text_color(p::muted()).child(hint)),
+                )
+                .child(control)
+        };
+        let account = if self.signed_in {
+            row(
+                "Google-Konto",
+                "Angemeldet. Likes, Playlists und Verlauf gehören zu diesem Konto.",
+                Button::new("sign-out")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(Lucide::LogOut))
+                    .label("Abmelden")
+                    .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx)))
+                    .into_any_element(),
+            )
+        } else {
+            row(
+                "Google-Konto",
+                "Nicht angemeldet. Ohne Konto gibt es Werbung und keine Bibliothek.",
+                Button::new("settings-sign-in")
+                    .small()
+                    .primary()
+                    .icon(Icon::new(Lucide::LogIn))
+                    .label("Anmelden")
+                    .disabled(!self.page_ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))
+                    .into_any_element(),
+            )
+        };
+        let discord = row(
+            "Discord-Status",
+            "Zeigt in Discord, welcher Song gerade läuft.",
+            Switch::new("discord-switch")
+                .checked(self.settings.discord)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_discord(*checked, cx)))
+                .into_any_element(),
+        );
+        let updates = row(
+            "Automatisch nach Updates suchen",
+            "Beim Start und alle sechs Stunden auf GitHub.",
+            Switch::new("update-switch")
+                .checked(self.settings.auto_update)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_auto_update(*checked, cx)))
+                .into_any_element(),
+        );
+        let check_now = row(
+            "Version",
+            env!("CARGO_PKG_VERSION"),
+            Button::new("check-updates")
+                .small()
+                .ghost()
+                .label("Jetzt prüfen")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.watch_for_updates(cx);
+                    this.show_notice("Suche nach Updates …", cx);
+                }))
+                .into_any_element(),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .max_w(px(640.))
+            .gap_6()
+            .child(heading("Einstellungen"))
+            .child(div().flex().flex_col().child(section_label("konto")).child(account))
+            .child(div().flex().flex_col().child(section_label("wiedergabe")).child(discord))
+            .child(div().flex().flex_col().child(section_label("updates")).child(updates).child(check_now))
+            .into_any_element()
     }
 
     fn render_explore(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1997,12 +2379,26 @@ impl YtmApp {
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .h(px(52.))
-                    .px_4()
-                    .font_family(p::MONO)
-                    .text_xs()
-                    .text_color(p::faint())
-                    .child(format!("// warteschlange · {}", self.queue.len())),
+                    .pl_4()
+                    .pr_2()
+                    .child(
+                        div()
+                            .font_family(p::MONO)
+                            .text_xs()
+                            .text_color(p::faint())
+                            .child(format!("// warteschlange · {}", self.queue.len())),
+                    )
+                    .child(
+                        Button::new("clear-queue")
+                            .ghost()
+                            .xsmall()
+                            .label("Leeren")
+                            .tooltip("Alles nach dem aktuellen Song entfernen")
+                            .disabled(self.queue_index.is_none_or(|i| i + 1 >= self.queue.len()))
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_upcoming(cx))),
+                    ),
             )
             .child(
                 div()
@@ -2023,11 +2419,13 @@ impl YtmApp {
                             .cursor_pointer()
                             .when(is_current, |d| d.bg(p::active()))
                             .hover(|d| d.bg(p::hover()))
+                            .group("queue-row")
                             .child(cover(track.thumbnail.clone(), 34., false))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1()
                                     .min_w_0()
                                     .child(
                                         div()
@@ -2038,6 +2436,24 @@ impl YtmApp {
                                     )
                                     .child(div().text_xs().truncate().text_color(p::muted()).child(track.artists.clone())),
                             )
+                            .when(!is_current, |d| {
+                                d.child(
+                                    div()
+                                        .invisible()
+                                        .group_hover("queue-row", |d| d.visible())
+                                        .child(
+                                            Button::new(("queue-remove", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .tooltip("Aus der Warteschlange")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.remove_from_queue(ix, cx);
+                                                })),
+                                        ),
+                                )
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| this.play_queue_index(ix, cx)))
                     })),
             )

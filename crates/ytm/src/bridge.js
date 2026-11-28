@@ -88,17 +88,28 @@
     try {
       videoId = p && p.getVideoData ? p.getVideoData().video_id || null : null;
     } catch (_) {}
+    // Signed in, the page plays the next song gaplessly in the same <video>, whose clock
+    // then keeps running across songs. The player API knows the time within the song.
+    const ad = isAd();
+    let time = v.currentTime || 0;
+    let duration = isFinite(v.duration) ? v.duration : 0;
+    if (!ad && p && p.getCurrentTime && p.getDuration) {
+      try {
+        time = p.getCurrentTime() || 0;
+        duration = p.getDuration() || 0;
+      } catch (_) {}
+    }
     const state = {
       type: "state",
       videoId,
-      time: v.currentTime || 0,
-      duration: isFinite(v.duration) ? v.duration : 0,
+      time,
+      duration,
       paused: v.paused,
       ended: v.ended,
       buffering: v.readyState < 3 && !v.paused,
       volume: Math.round((v.volume || 0) * 100),
       muted: v.muted,
-      ad: isAd(),
+      ad,
     };
     const key = JSON.stringify(state);
     if (force || key !== lastSent) {

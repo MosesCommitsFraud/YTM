@@ -4,7 +4,10 @@
 //! the user signs in or confirms a consent page. All communication goes through
 //! `bridge.js`.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result, anyhow};
 use futures::{
@@ -18,6 +21,7 @@ use serde_json::Value;
 
 const BRIDGE_JS: &str = include_str!("bridge.js");
 pub const HOME_URL: &str = "https://music.youtube.com/";
+pub const LOGOUT_URL: &str = "https://accounts.google.com/Logout?continue=https%3A%2F%2Fmusic.youtube.com%2F";
 pub const LOGIN_URL: &str =
     "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
@@ -68,14 +72,32 @@ pub enum BridgeEvent {
     Ended,
 }
 
+/// How long an API call may take before it fails.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the page may take to load before it is loaded again.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct PendingCall {
+    sender: oneshot::Sender<Result<Value>>,
+    started: Instant,
+    /// The script that sends it, to send it once more if the page reloads meanwhile.
+    script: String,
+    resent: bool,
+}
+
 pub struct Bridge {
     webview: Entity<WebView>,
     ready: bool,
+    /// The page is on a Google sign-in or consent page, where it waits for the user.
+    foreign: bool,
+    /// When the current page started loading, or when it last answered anything.
+    last_sign_of_life: Instant,
     next_id: u64,
-    pending: HashMap<u64, oneshot::Sender<Result<Value>>>,
+    pending: HashMap<u64, PendingCall>,
     /// Scripts waiting for the page to become ready, with the API call id they answer.
     queued: Vec<(Option<u64>, String)>,
     _listener: Task<()>,
+    _watchdog: Task<()>,
 }
 
 impl EventEmitter<BridgeEvent> for Bridge {}
@@ -129,13 +151,51 @@ impl Bridge {
             }
         });
 
+        let watchdog = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(10)).await;
+            if this.update(cx, |this, cx| this.check_health(cx)).is_err() {
+                break;
+            }
+        });
+
         Self {
             webview,
             ready: false,
+            foreign: false,
+            last_sign_of_life: Instant::now(),
             next_id: 1,
             pending: HashMap::new(),
             queued: Vec::new(),
             _listener: listener,
+            _watchdog: watchdog,
+        }
+    }
+
+    /// Fails calls the page never answered, and loads the page again when it stopped
+    /// answering altogether or never finished loading.
+    fn check_health(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let queued: Vec<u64> = self.queued.iter().filter_map(|(id, _)| *id).collect();
+        let expired: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(id, call)| !queued.contains(id) && now - call.started > CALL_TIMEOUT)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            if let Some(call) = self.pending.remove(id) {
+                let _ = call.sender.send(Err(anyhow!("YouTube Music hat nicht geantwortet")));
+            }
+        }
+        if self.foreign {
+            return;
+        }
+        let silent = now - self.last_sign_of_life;
+        let stuck_loading = !self.ready && silent > LOAD_TIMEOUT;
+        let stopped_answering = self.ready && !expired.is_empty() && silent > CALL_TIMEOUT;
+        if stuck_loading || stopped_answering {
+            log::warn!("the music page stopped responding; loading it again");
+            self.load(HOME_URL, cx);
         }
     }
 
@@ -155,6 +215,7 @@ impl Bridge {
 
     pub fn load(&mut self, url: &str, cx: &mut Context<Self>) {
         self.page_changed();
+        self.last_sign_of_life = Instant::now();
         self.webview.update(cx, |view, _| view.load_url(url));
     }
 
@@ -162,6 +223,16 @@ impl Bridge {
     /// Calls still queued are sent once the new page is ready.
     fn page_changed(&mut self) {
         self.ready = false;
+        let queued: Vec<u64> = self.queued.iter().filter_map(|(id, _)| *id).collect();
+        // A call the old page never answered is sent once more to the new page.
+        let mut lost = Vec::new();
+        for (id, call) in &mut self.pending {
+            if !queued.contains(id) && !call.resent {
+                call.resent = true;
+                lost.push((Some(*id), call.script.clone()));
+            }
+        }
+        self.queued.extend(lost);
         let queued: Vec<u64> = self.queued.iter().filter_map(|(id, _)| *id).collect();
         self.pending.retain(|id, _| queued.contains(id));
     }
@@ -174,22 +245,31 @@ impl Bridge {
                 return;
             }
         };
+        if !matches!(message, PageMessage::Debug { .. }) {
+            self.last_sign_of_life = Instant::now();
+        }
         match message {
             PageMessage::Ready { logged_in } => {
+                self.foreign = false;
                 // A fresh page cannot answer calls started on the previous one.
                 self.page_changed();
                 self.ready = true;
-                for (_, script) in std::mem::take(&mut self.queued) {
+                for (id, script) in std::mem::take(&mut self.queued) {
+                    // The call's time starts when it reaches the page.
+                    if let Some(call) = id.and_then(|id| self.pending.get_mut(&id)) {
+                        call.started = Instant::now();
+                    }
                     self.eval(&script, cx);
                 }
                 cx.emit(BridgeEvent::Ready { logged_in });
             }
             PageMessage::Page { host } => {
                 self.page_changed();
+                self.foreign = true;
                 cx.emit(BridgeEvent::ForeignPage { host });
             }
             PageMessage::Api { id, ok, status, body } => {
-                let Some(sender) = self.pending.remove(&id) else { return };
+                let Some(PendingCall { sender, .. }) = self.pending.remove(&id) else { return };
                 let result = if ok {
                     serde_json::from_str(&body).context("invalid JSON from YouTube Music")
                 } else {
@@ -232,11 +312,19 @@ impl Bridge {
         let id = self.next_id;
         self.next_id += 1;
         let (sender, receiver) = oneshot::channel();
-        self.pending.insert(id, sender);
         let script = format!(
             "window.__ytm && window.__ytm.api({id}, {}, {});",
             Value::from(endpoint),
             body
+        );
+        self.pending.insert(
+            id,
+            PendingCall {
+                sender,
+                started: Instant::now(),
+                script: script.clone(),
+                resent: false,
+            },
         );
         self.command(Some(id), script, cx);
         async move { receiver.await.map_err(|_| anyhow!("request cancelled"))? }

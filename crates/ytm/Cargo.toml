@@ -20,6 +20,7 @@ fastrand = "2"
 souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 raw-window-handle = "0.6"
 semver = "1"
+discord-rich-presence = "1.1"
 self-replace = "1.5"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

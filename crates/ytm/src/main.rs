@@ -5,6 +5,7 @@ mod api;
 mod app;
 mod assets;
 mod bridge;
+mod discord;
 mod instance;
 mod media;
 mod palette;
