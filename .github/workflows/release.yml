@@ -1,0 +1,48 @@
+# Builds the native app and publishes it as a GitHub release.
+# Push a tag such as v2.0.0-alpha.2 (matching crates/ytm/Cargo.toml) to run it.
+# The in-app updater looks for the ytm-windows-x64.zip asset this uploads.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v2*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the crate version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path crates/ytm/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            Write-Error "Tag ${{ github.ref_name }} does not match crate version $version"
+            exit 1
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release -p ytm
+
+      - name: Build
+        run: cargo build --release -p ytm
+
+      - name: Package
+        shell: pwsh
+        run: Compress-Archive -Path target/release/ytm.exe -DestinationPath ytm-windows-x64.zip
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ytm-windows-x64.zip
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true

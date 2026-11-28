@@ -18,11 +18,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::Disableable as _;
 use serde_json::Value;
 
-use crate::api::{self, Collection, CollectionKind, CollectionPage, LikeStatus, SearchResults, Shelf, ShelfItem, Track};
+use crate::api::{self, Collection, CollectionKind, CollectionPage, LikeStatus, Lyrics, SearchResults, Shelf, ShelfItem, Track};
 use crate::bridge::{self, Bridge, BridgeEvent, PlayerState};
 use crate::media::{MediaCommand, SystemMedia};
 use crate::palette as p;
 use crate::settings::{Repeat, Settings};
+use crate::updater::{self, Release};
 use futures::StreamExt as _;
 
 #[derive(Clone, PartialEq)]
@@ -46,6 +47,21 @@ enum Overlay {
     Login,
     /// A consent or other Google page that needs the user before music loads.
     Consent,
+}
+
+enum UpdateState {
+    Idle,
+    Available(Release),
+    Installing(Release),
+    /// Installed; takes effect after a restart.
+    Ready(Release),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SidePanel {
+    Queue,
+    Lyrics,
 }
 
 /// Where the queue came from, so "next" can keep going sensibly.
@@ -77,7 +93,12 @@ pub struct YtmApp {
     queue: Rc<Vec<Track>>,
     queue_index: Option<usize>,
     queue_source: QueueSource,
-    show_queue: bool,
+    side_panel: Option<SidePanel>,
+    /// Lyrics of the current song: `Ready(None)` when it has none.
+    lyrics: Load<Option<Lyrics>>,
+    /// The inline "new playlist" field, and the song to put in it.
+    new_playlist_input: Entity<InputState>,
+    creating_playlist: Option<Option<Track>>,
 
     player: PlayerState,
     like: Option<LikeStatus>,
@@ -107,12 +128,15 @@ pub struct YtmApp {
     /// The song the overlay shows, and whether its duration was known then.
     media_metadata: Option<(String, bool)>,
     _media_task: Task<()>,
+    update: UpdateState,
+    _update_task: Task<()>,
 }
 
 impl YtmApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let bridge = cx.new(|cx| Bridge::new(window, cx));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Songs, Alben, Künstler suchen"));
+        let new_playlist_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name der Playlist"));
         let progress = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001).default_value(0.));
         let settings = Settings::load();
         let initial_volume = settings.volume.min(100);
@@ -137,6 +161,21 @@ impl YtmApp {
         let subscriptions = vec![
             cx.subscribe_in(&bridge, window, Self::on_bridge_event),
             cx.subscribe_in(&search_input, window, Self::on_search_input),
+            cx.subscribe_in(&new_playlist_input, window, |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let title = input.read(cx).value().trim().to_string();
+                    if !title.is_empty() {
+                        this.create_playlist(title, cx);
+                    }
+                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                    window.focus(&this.focus_handle, cx);
+                }
+                InputEvent::Blur => {
+                    this.creating_playlist = None;
+                    cx.notify();
+                }
+                _ => {}
+            }),
             cx.subscribe_in(&progress, window, |this, _, event: &SliderEvent, _, cx| match event {
                 SliderEvent::Change(value) => {
                     this.seeking = Some(value.start());
@@ -178,7 +217,10 @@ impl YtmApp {
             queue: Rc::new(Vec::new()),
             queue_index: None,
             queue_source: QueueSource::Radio,
-            show_queue: false,
+            side_panel: None,
+            lyrics: Load::Idle,
+            new_playlist_input,
+            creating_playlist: None,
             player: PlayerState { volume: initial_volume, paused: true, ..Default::default() },
             settings,
             unshuffled: None,
@@ -187,6 +229,8 @@ impl YtmApp {
             media_reported: None,
             media_metadata: None,
             _media_task: media_task,
+            update: UpdateState::Idle,
+            _update_task: Task::ready(()),
             like: None,
             progress,
             volume,
@@ -229,6 +273,9 @@ impl YtmApp {
                     self.load_home(cx);
                     self.load_library(cx);
                 }
+                if first_load && std::env::var_os("YTM_NO_UPDATE").is_none() {
+                    self.watch_for_updates(cx);
+                }
                 if first_load {
                     if let Some(query) = self.selftest.clone() {
                         self.player.volume = 0;
@@ -267,11 +314,11 @@ impl YtmApp {
                 if self.selftest.is_some() && (state.time as i64) / 5 != self.selftest_logged {
                     self.selftest_logged = (state.time as i64) / 5;
                     log::info!(
-                        "selftest state: video {:?} {:.1}/{:.1}s paused={} volume={}",
-                        state.video_id, state.time, state.duration, state.paused, state.volume
+                        "selftest state: video {:?} {:.1}/{:.1}s paused={} volume={} ad={}",
+                        state.video_id, state.time, state.duration, state.paused, state.volume, state.ad
                     );
                 }
-                if self.selftest.is_some() && !self.selftest_seeked && state.time > 6. && state.duration > 20. {
+                if self.selftest.is_some() && !self.selftest_seeked && !state.ad && state.time > 6. && state.duration > 20. {
                     self.selftest_seeked = true;
                     let target = state.duration - 4.;
                     log::info!("selftest: jumping to {target:.0}s to test the next song");
@@ -424,7 +471,11 @@ impl YtmApp {
                             if let Some(first) = results.tracks.first().cloned() {
                                 this.play_radio(first, cx);
                             }
-                            let wanted = if std::env::var_os("YTM_SELFTEST_PLAYLIST").is_some() { CollectionKind::Playlist } else { CollectionKind::Album };
+                            let wanted = match std::env::var("YTM_SELFTEST_KIND").as_deref() {
+                                Ok("playlist") => CollectionKind::Playlist,
+                                Ok("artist") => CollectionKind::Artist,
+                                _ => CollectionKind::Album,
+                            };
                             if let Some(c) = results.collections.iter().find(|c| c.kind == wanted).cloned() {
                                 this.load_collection(c, cx);
                             }
@@ -455,7 +506,13 @@ impl YtmApp {
                         if page.thumbnail.is_none() {
                             page.thumbnail = collection.thumbnail.clone();
                         }
-                        log::info!("collection '{}': {} tracks, subtitle '{}'", page.title, page.tracks.len(), page.subtitle);
+                        log::info!(
+                            "collection '{}': {} tracks, subtitle '{}', shelves {:?}",
+                            page.title,
+                            page.tracks.len(),
+                            page.subtitle,
+                            page.shelves.iter().map(|s| format!("{} ({})", s.title, s.items.len())).collect::<Vec<_>>()
+                        );
                         continuation = page.continuation.take();
                         Load::Ready(Rc::new(page))
                     }
@@ -636,6 +693,9 @@ impl YtmApp {
     fn report_to_system(&mut self, _cx: &mut Context<Self>) {
         let Some(track) = self.current().cloned() else { return };
         let Some(media) = self.system_media.as_mut() else { return };
+        if self.player.ad {
+            return;
+        }
         let duration_known = self.player.duration > 0.;
         let needs_metadata = match &self.media_metadata {
             Some((id, had_duration)) => *id != track.video_id || (!had_duration && duration_known),
@@ -682,6 +742,7 @@ impl YtmApp {
             QueueSource::Radio => None,
         };
         self.like = None;
+        self.lyrics = Load::Loading;
         self.player.time = 0.;
         self.bridge.update(cx, |b, cx| b.play(&track.video_id, playlist_id.as_deref(), cx));
 
@@ -694,8 +755,14 @@ impl YtmApp {
                 if this.current().map(|t| &t.video_id) != Some(&track.video_id) {
                     return;
                 }
-                log::info!("up next: {} tracks, like status {:?}", next.tracks.len(), next.like_status);
+                log::info!(
+                    "up next: {} tracks, like status {:?}, lyrics {:?}",
+                    next.tracks.len(),
+                    next.like_status,
+                    next.lyrics_browse_id
+                );
                 this.like = next.like_status;
+                this.load_lyrics(track.video_id.clone(), next.lyrics_browse_id.clone(), cx);
                 if this.queue_source == QueueSource::Radio && this.queue.len() <= 1 {
                     let mut queue = vec![track.clone()];
                     queue.extend(next.tracks.into_iter().filter(|t| t.video_id != track.video_id));
@@ -708,6 +775,211 @@ impl YtmApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn load_lyrics(&mut self, video_id: String, browse_id: Option<String>, cx: &mut Context<Self>) {
+        let Some(browse_id) = browse_id else {
+            self.lyrics = Load::Ready(None);
+            return;
+        };
+        let request = self.request(api::browse_request(&browse_id), cx);
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                if this.current().map(|t| t.video_id.as_str()) != Some(video_id.as_str()) {
+                    return;
+                }
+                this.lyrics = match result {
+                    Ok(value) => {
+                        let lyrics = api::parse_lyrics(&value);
+                        log::info!(
+                            "lyrics: {}",
+                            lyrics.as_ref().map_or("none".to_string(), |l| format!("{} lines, {}", l.text.lines().count(), l.source))
+                        );
+                        Load::Ready(lyrics)
+                    }
+                    Err(err) => Load::Failed(err.to_string()),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
+        self.side_panel = if self.side_panel == Some(panel) { None } else { Some(panel) };
+        cx.notify();
+    }
+
+    fn start_new_playlist(&mut self, track: Option<Track>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.signed_in {
+            self.show_notice("Zum Anlegen von Playlists bitte anmelden", cx);
+            return;
+        }
+        self.creating_playlist = Some(track);
+        self.new_playlist_input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn create_playlist(&mut self, title: String, cx: &mut Context<Self>) {
+        let track = self.creating_playlist.take().flatten();
+        let request = self.request(api::create_playlist_request(&title, track.as_ref().map(|t| t.video_id.as_str())), cx);
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                match result.map(|value| api::parse_created_playlist(&value)) {
+                    Ok(Some(_)) => {
+                        this.show_notice(format!("Playlist „{title}“ angelegt"), cx);
+                        this.load_library(cx);
+                    }
+                    Ok(None) => this.show_notice("YouTube Music hat keine Playlist angelegt", cx),
+                    Err(err) => this.show_notice(format!("Anlegen fehlgeschlagen: {err}"), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Checks GitHub now and then every six hours.
+    fn watch_for_updates(&mut self, cx: &mut Context<Self>) {
+        let client = cx.http_client();
+        self._update_task = cx.spawn(async move |this, cx| loop {
+            match updater::check(client.clone()).await {
+                Ok(Some(release)) => {
+                    log::info!("update available: {}", release.version);
+                    let still_open = this
+                        .update(cx, |this, cx| {
+                            if matches!(this.update, UpdateState::Idle | UpdateState::Failed(_)) {
+                                this.update = UpdateState::Available(release);
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !still_open {
+                        break;
+                    }
+                }
+                Ok(None) => log::info!("no update; this is {}", updater::current_version()),
+                Err(err) => log::warn!("update check failed: {err:#}"),
+            }
+            cx.background_executor().timer(Duration::from_secs(6 * 60 * 60)).await;
+        });
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Available(release) = std::mem::replace(&mut self.update, UpdateState::Idle) else { return };
+        self.update = UpdateState::Installing(release.clone());
+        let client = cx.http_client();
+        let install = cx.background_executor().spawn(updater::install(client, release.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = install.await;
+            this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(()) => {
+                        log::info!("installed {}", release.version);
+                        UpdateState::Ready(release)
+                    }
+                    Err(err) => {
+                        log::warn!("update failed: {err:#}");
+                        UpdateState::Failed(format!("{err:#}"))
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn restart_after_update(&mut self, cx: &mut Context<Self>) {
+        match updater::restart() {
+            Ok(()) => cx.quit(),
+            Err(err) => self.show_notice(format!("Neustart fehlgeschlagen: {err}"), cx),
+        }
+    }
+
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (text, action): (String, Option<AnyElement>) = match &self.update {
+            UpdateState::Idle => return None,
+            UpdateState::Available(release) => (
+                format!("v{} ist da", release.version),
+                Some(
+                    Button::new("install-update")
+                        .xsmall()
+                        .primary()
+                        .label("Installieren")
+                        .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                        .into_any_element(),
+                ),
+            ),
+            UpdateState::Installing(release) => (
+                format!("v{} wird geladen …", release.version),
+                Some(Spinner::new().xsmall().into_any_element()),
+            ),
+            UpdateState::Ready(release) => (
+                format!("v{} ist installiert", release.version),
+                Some(
+                    Button::new("restart-update")
+                        .xsmall()
+                        .primary()
+                        .label("Neu starten")
+                        .on_click(cx.listener(|this, _, _, cx| this.restart_after_update(cx)))
+                        .into_any_element(),
+                ),
+            ),
+            UpdateState::Failed(_) => ("Update fehlgeschlagen".into(), None),
+        };
+        let tooltip = match &self.update {
+            UpdateState::Failed(err) => Some(err.clone()),
+            _ => None,
+        };
+        let page_url = match &self.update {
+            UpdateState::Available(r) | UpdateState::Installing(r) | UpdateState::Ready(r) => Some(r.page_url.clone()),
+            _ => None,
+        };
+        Some(
+            div()
+                .mx_2()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(p::raised())
+                .border_1()
+                .border_color(p::border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(div().font_family(p::MONO).text_xs().text_color(p::accent()).child("// update"))
+                        .child(
+                            div()
+                                .id("update-notes")
+                                .text_xs()
+                                .truncate()
+                                .text_color(p::text())
+                                .when(page_url.is_some(), |d| d.cursor_pointer().hover(|d| d.underline()))
+                                .child(text)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(url) = &page_url {
+                                        cx.open_url(url);
+                                    }
+                                }),
+                        )
+                        .children(tooltip.map(|err| div().text_xs().truncate().text_color(p::faint()).child(err))),
+                )
+                .children(action)
+                .into_any_element(),
+        )
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
@@ -903,12 +1175,26 @@ impl YtmApp {
                 div()
                     .mt_5()
                     .mb_1()
-                    .px_4()
-                    .font_family(p::MONO)
-                    .text_xs()
-                    .text_color(p::faint())
-                    .child("// playlists"),
+                    .pl_4()
+                    .pr_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_family(p::MONO).text_xs().text_color(p::faint()).child("// playlists"))
+                    .when(self.signed_in, |d| {
+                        d.child(
+                            Button::new("new-playlist")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip("Neue Playlist")
+                                .on_click(cx.listener(|this, _, window, cx| this.start_new_playlist(None, window, cx))),
+                        )
+                    }),
             )
+            .when(self.creating_playlist.is_some(), |d| {
+                d.child(div().px_2().pb_1().child(Input::new(&self.new_playlist_input).xsmall()))
+            })
             .child(
                 div()
                     .id("sidebar-playlists")
@@ -930,6 +1216,7 @@ impl YtmApp {
                         )
                     }),
             )
+            .children(self.render_update_banner(cx))
             .child(
                 div()
                     .p_3()
@@ -1287,6 +1574,7 @@ impl YtmApp {
                             ),
                     )
                     .child(self.render_track_list("collection", tracks, playlist_id, editable, cx))
+                    .children(page.shelves.iter().enumerate().map(|(ix, shelf)| self.render_shelf(1000 + ix, shelf, cx)))
                     .into_any_element()
             }
             Load::Failed(err) => error_view(err),
@@ -1404,7 +1692,16 @@ impl YtmApp {
                                     let playlists = menu_playlists.clone();
                                     let this = menu_this.clone();
                                     let track = track.clone();
+                                    let new_this = menu_this.clone();
+                                    let new_track = track.clone();
                                     menu = menu.separator().submenu("Zu Playlist hinzufügen", window, cx, move |mut sub, _, _| {
+                                        let np_this = new_this.clone();
+                                        let np_track = new_track.clone();
+                                        sub = sub
+                                            .item(PopupMenuItem::new("Neue Playlist …").on_click(move |_, window, cx| {
+                                                np_this.update(cx, |this, cx| this.start_new_playlist(Some(np_track.clone()), window, cx)).ok();
+                                            }))
+                                            .separator();
                                         for playlist in playlists.iter() {
                                             let this = this.clone();
                                             let track = track.clone();
@@ -1498,6 +1795,46 @@ impl YtmApp {
             )
     }
 
+    fn render_lyrics(&self) -> impl IntoElement {
+        let body = match &self.lyrics {
+            Load::Ready(Some(lyrics)) => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(div().text_sm().line_height(rems(1.6)).text_color(p::text()).child(lyrics.text.clone()))
+                .child(div().font_family(p::MONO).text_xs().text_color(p::faint()).child(lyrics.source.clone()))
+                .into_any_element(),
+            Load::Ready(None) => div()
+                .text_sm()
+                .text_color(p::muted())
+                .child("Für diesen Song gibt es keinen Songtext.")
+                .into_any_element(),
+            Load::Failed(err) => div().text_xs().text_color(p::faint()).child(err.clone()).into_any_element(),
+            _ => div().flex().justify_center().py_8().child(Spinner::new()).into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .w(px(340.))
+            .h_full()
+            .flex_none()
+            .bg(p::panel())
+            .border_l_1()
+            .border_color(p::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(52.))
+                    .px_4()
+                    .font_family(p::MONO)
+                    .text_xs()
+                    .text_color(p::faint())
+                    .child("// songtext"),
+            )
+            .child(div().id("lyrics-scroll").flex_1().min_h_0().overflow_y_scrollbar().px_5().pb_6().child(body))
+    }
+
     fn render_player_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let track = self.current().cloned();
         let has_track = track.is_some();
@@ -1545,13 +1882,19 @@ impl YtmApp {
                                     .text_color(p::text())
                                     .child(track.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Nichts läuft".into())),
                             )
-                            .child(
+                            .child(if self.player.ad {
+                                div()
+                                    .font_family(p::MONO)
+                                    .text_xs()
+                                    .text_color(p::accent())
+                                    .child("werbung · der song startet gleich")
+                            } else {
                                 div()
                                     .text_xs()
                                     .truncate()
                                     .text_color(p::muted())
-                                    .child(track.as_ref().map(|t| t.artists.clone()).unwrap_or_default()),
-                            ),
+                                    .child(track.as_ref().map(|t| t.artists.clone()).unwrap_or_default())
+                            }),
                     )
                     .when(has_track, |d| {
                         d.child(
@@ -1646,7 +1989,7 @@ impl YtmApp {
                             .w_full()
                             .max_w(px(620.))
                             .child(time_label(shown_time))
-                            .child(div().flex_1().child(Slider::new(&self.progress).disabled(!has_track)))
+                            .child(div().flex_1().child(Slider::new(&self.progress).disabled(!has_track || self.player.ad)))
                             .child(time_label(duration)),
                     ),
             )
@@ -1660,15 +2003,21 @@ impl YtmApp {
                     .w(px(300.))
                     .flex_none()
                     .child(
+                        Button::new("lyrics")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::MicVocal).when(self.side_panel == Some(SidePanel::Lyrics), |i| i.text_color(p::accent())))
+                            .tooltip("Songtext")
+                            .disabled(!has_track)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Lyrics, cx))),
+                    )
+                    .child(
                         Button::new("queue")
                             .ghost()
                             .small()
-                            .icon(Icon::new(Lucide::ListMusic).when(self.show_queue, |i| i.text_color(p::accent())))
+                            .icon(Icon::new(Lucide::ListMusic).when(self.side_panel == Some(SidePanel::Queue), |i| i.text_color(p::accent())))
                             .tooltip("Warteschlange")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_queue = !this.show_queue;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Queue, cx))),
                     )
                     .child(Icon::new(volume_icon).size_4().text_color(p::muted()))
                     .child(div().w(px(110.)).child(Slider::new(&self.volume))),
@@ -1680,7 +2029,7 @@ impl Render for YtmApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
         FIRST_FRAME.call_once(|| log::info!("first frame rendered"));
-        let show_queue = self.show_queue && self.overlay.is_none() && !self.queue.is_empty();
+        let panel = self.side_panel.filter(|_| self.overlay.is_none() && self.current().is_some());
         let focus_handle = self.focus_handle.clone();
         div()
             .track_focus(&self.focus_handle)
@@ -1695,8 +2044,9 @@ impl Render for YtmApp {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    // Clicking outside the search field gives the keyboard back to the player.
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&focus_handle, cx))
+                    // A click gives the keyboard back to the player first; a text field that is
+                    // clicked takes it again in the bubble phase.
+                    .capture_any_mouse_down(move |_, window, cx| window.focus(&focus_handle, cx))
                     .child(self.render_sidebar(cx))
                     .child(
                         div()
@@ -1707,7 +2057,11 @@ impl Render for YtmApp {
                             .child(self.render_top_bar(cx))
                             .child(div().flex_1().min_h_0().child(self.render_content(cx))),
                     )
-                    .when(show_queue, |d| d.child(self.render_queue(cx))),
+                    .map(|d| match panel {
+                        Some(SidePanel::Queue) => d.child(self.render_queue(cx)),
+                        Some(SidePanel::Lyrics) => d.child(self.render_lyrics()),
+                        None => d,
+                    }),
             )
             .child(self.render_player_bar(cx))
             .when(self.overlay.is_none() && std::env::var_os("YTM_WEB_VISIBLE").is_some(), |d| {

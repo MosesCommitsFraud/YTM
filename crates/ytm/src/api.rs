@@ -63,6 +63,8 @@ pub struct CollectionPage {
     pub tracks: Vec<Track>,
     /// Long playlists arrive in pages of about 100 songs.
     pub continuation: Option<Continuation>,
+    /// Carousels below the list: an artist's albums and singles, related releases.
+    pub shelves: Vec<Shelf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +92,14 @@ pub enum LikeStatus {
 pub struct WatchNext {
     pub tracks: Vec<Track>,
     pub like_status: Option<LikeStatus>,
+    /// Where the song's lyrics can be fetched, if it has any.
+    pub lyrics_browse_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lyrics {
+    pub text: String,
+    pub source: String,
 }
 
 // ---- request bodies --------------------------------------------------------
@@ -142,6 +152,18 @@ pub fn continuation_request(continuation: &Continuation) -> (String, Value) {
         Continuation::Command(token) => ("browse".into(), json!({ "continuation": token })),
         Continuation::Legacy(token) => (format!("browse?ctoken={token}&continuation={token}&type=next"), json!({})),
     }
+}
+
+pub fn create_playlist_request(title: &str, video_id: Option<&str>) -> (&'static str, Value) {
+    let mut body = json!({ "title": title, "description": "", "privacyStatus": "PRIVATE" });
+    if let Some(video_id) = video_id {
+        body["videoIds"] = json!([video_id]);
+    }
+    ("playlist/create", body)
+}
+
+pub fn parse_created_playlist(response: &Value) -> Option<String> {
+    response.get("playlistId").and_then(Value::as_str).map(str::to_string)
 }
 
 pub fn like_request(video_id: &str, like: bool) -> (&'static str, Value) {
@@ -528,6 +550,7 @@ pub fn parse_collection(response: &Value) -> CollectionPage {
         thumbnail: thumb,
         tracks,
         continuation: find_continuation(list),
+        shelves: parse_home(response),
     }
 }
 
@@ -578,7 +601,21 @@ pub fn parse_next(response: &Value) -> WatchNext {
             "DISLIKE" => LikeStatus::Dislike,
             _ => LikeStatus::Indifferent,
         });
-    WatchNext { tracks, like_status }
+    let lyrics_browse_id = all(response, "browseEndpoint")
+        .into_iter()
+        .filter_map(|e| e.get("browseId").and_then(Value::as_str))
+        .find(|id| id.starts_with("MPLYt"))
+        .map(str::to_string);
+    WatchNext { tracks, like_status, lyrics_browse_id }
+}
+
+pub fn parse_lyrics(response: &Value) -> Option<Lyrics> {
+    let shelf = first(response, "musicDescriptionShelfRenderer")?;
+    let text = text(shelf.get("description"));
+    (!text.is_empty()).then(|| Lyrics {
+        text,
+        source: self::text(shelf.get("footer")),
+    })
 }
 
 pub fn format_time(seconds: f64) -> String {

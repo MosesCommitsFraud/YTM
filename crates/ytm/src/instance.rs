@@ -23,17 +23,33 @@ pub struct InstanceGuard {
     _mutex: windows::Win32::Foundation::HANDLE,
 }
 
+/// Passed to the new version after an update: it waits for the old one to quit
+/// instead of handing over to it.
+pub const AFTER_UPDATE_ARG: &str = "--after-update";
+
 /// Returns `None` when another instance already runs; that instance is brought to the front.
-pub fn acquire() -> Option<InstanceGuard> {
+/// With `wait`, it keeps trying for a while instead, for a restart after an update.
+pub fn acquire(wait: bool) -> Option<InstanceGuard> {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
         use windows::Win32::System::Threading::CreateMutexW;
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
         use windows::core::w;
 
-        let mutex = unsafe { CreateMutexW(None, true, w!("Local\\YTM-single-instance")) }.ok()?;
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mutex = unsafe { CreateMutexW(None, true, w!("Local\\YTM-single-instance")) }.ok()?;
+            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                return Some(InstanceGuard { _mutex: mutex });
+            }
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            if wait && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             if let Ok(window) = unsafe { FindWindowW(None, w!("YTM")) } {
                 unsafe {
                     let _ = ShowWindow(window, SW_RESTORE);
@@ -42,10 +58,12 @@ pub fn acquire() -> Option<InstanceGuard> {
             }
             return None;
         }
-        Some(InstanceGuard { _mutex: mutex })
     }
     #[cfg(not(target_os = "windows"))]
-    Some(InstanceGuard {})
+    {
+        let _ = wait;
+        Some(InstanceGuard {})
+    }
 }
 
 /// Waits until a WebView2 browser process from a previous run has released the profile.

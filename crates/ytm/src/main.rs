@@ -9,6 +9,7 @@ mod instance;
 mod media;
 mod palette;
 mod settings;
+mod updater;
 
 use std::sync::Arc;
 
@@ -45,7 +46,8 @@ fn init_logging() {
 fn main() {
     init_logging();
 
-    let Some(_instance) = instance::acquire() else {
+    let after_update = std::env::args().any(|arg| arg == instance::AFTER_UPDATE_ARG);
+    let Some(_instance) = instance::acquire(after_update) else {
         log::info!("YTM is already running");
         return;
     };
@@ -59,7 +61,11 @@ fn main() {
 
     gpui_kit::application()
         .with_assets(assets::AppAssets)
-        .with_http_client(Arc::new(reqwest_client::ReqwestClient::new()))
+        // GitHub's API refuses requests without a user agent.
+        .with_http_client(Arc::new(
+            reqwest_client::ReqwestClient::user_agent(concat!("YTM/", env!("CARGO_PKG_VERSION")))
+                .unwrap_or_else(|_| reqwest_client::ReqwestClient::new()),
+        ))
         .run(|cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);

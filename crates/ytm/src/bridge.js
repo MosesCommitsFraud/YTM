@@ -73,6 +73,12 @@
 
   // ---- playback -----------------------------------------------------------
 
+  // Ads play in the same <video> element as the song.
+  const isAd = () => {
+    const p = player();
+    return !!(p && p.classList && p.classList.contains("ad-showing"));
+  };
+
   let lastSent = "";
   function sendState(force) {
     const p = player();
@@ -92,6 +98,7 @@
       buffering: v.readyState < 3 && !v.paused,
       volume: Math.round((v.volume || 0) * 100),
       muted: v.muted,
+      ad: isAd(),
     };
     const key = JSON.stringify(state);
     if (force || key !== lastSent) {
@@ -108,9 +115,14 @@
     for (const ev of ["timeupdate", "play", "pause", "playing", "waiting", "loadedmetadata", "durationchange", "volumechange"]) {
       v.addEventListener(ev, () => sendState(false));
     }
+    for (const ev of ["loadedmetadata", "playing", "volumechange"]) {
+      v.addEventListener(ev, applyVolume);
+    }
+    applyVolume();
     v.addEventListener("ended", () => {
       sendState(true);
-      post({ type: "ended" });
+      // The end of an ad is not the end of the song.
+      if (!isAd()) post({ type: "ended" });
     });
   }
 
@@ -151,7 +163,21 @@
     else if (video()) video().currentTime = seconds;
   }
 
+  // YouTube restores its own saved volume whenever a song loads; the app's volume wins.
+  let desiredVolume = null;
+  function applyVolume() {
+    const v = video();
+    if (desiredVolume === null || !v) return;
+    const target = Math.max(0, Math.min(1, desiredVolume / 100));
+    if (Math.abs(v.volume - target) > 0.005) {
+      const p = player();
+      if (p && p.setVolume) p.setVolume(desiredVolume);
+      v.volume = target;
+    }
+  }
+
   function setVolume(percent) {
+    desiredVolume = percent;
     const p = player();
     if (p && p.setVolume) {
       p.setVolume(percent);

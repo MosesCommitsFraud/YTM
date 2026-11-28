@@ -31,6 +31,8 @@ pub struct PlayerState {
     pub paused: bool,
     pub buffering: bool,
     pub volume: u32,
+    /// An ad plays instead of the song.
+    pub ad: bool,
 }
 
 #[derive(Deserialize)]
