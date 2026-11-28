@@ -364,3 +364,6 @@ pack2/win-unpacked/resources/app.asar.unpacked/assets/svgs/thumb_up.svg
 pack2/win-unpacked/resources/app.asar.unpacked/assets/svgs/volume_down.svg
 pack2/win-unpacked/resources/app.asar.unpacked/assets/svgs/volume_off.svg
 pack2/win-unpacked/resources/app.asar.unpacked/assets/svgs/volume_up.svg
+
+# Rust
+/target

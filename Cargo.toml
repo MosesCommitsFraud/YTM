@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/ytm"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[profile.dev.package."*"]
+opt-level = 2
