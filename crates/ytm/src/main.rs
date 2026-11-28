@@ -43,6 +43,24 @@ fn init_logging() {
     let _ = log::set_boxed_logger(Box::new(QuietLogger(logger)));
 }
 
+/// The saved window place, if it is still on a connected display; otherwise centered.
+fn initial_bounds(cx: &App) -> WindowBounds {
+    let centered = WindowBounds::Windowed(Bounds::centered(None, size(px(1320.), px(840.)), cx));
+    let Some(saved) = settings::Settings::load().window else { return centered };
+    let bounds = Bounds::new(point(px(saved.x), px(saved.y)), size(px(saved.width.max(960.)), px(saved.height.max(600.))));
+    // At least the top strip (where the title bar is) must be on some display.
+    let grip = Bounds::new(bounds.origin, size(bounds.size.width, px(40.)));
+    let visible = cx.displays().iter().any(|display| {
+        let overlap = display.bounds().intersect(&grip);
+        overlap.size.width > px(100.) && overlap.size.height > px(20.)
+    });
+    match (visible, saved.maximized) {
+        (false, _) => centered,
+        (true, true) => WindowBounds::Maximized(bounds),
+        (true, false) => WindowBounds::Windowed(bounds),
+    }
+}
+
 fn main() {
     init_logging();
 
@@ -70,9 +88,8 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
-            let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(initial_bounds(cx)),
                 window_min_size: Some(size(px(960.), px(600.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("YTM".into()),

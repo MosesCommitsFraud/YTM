@@ -17,6 +17,9 @@ pub struct Track {
     pub thumbnail: Option<String>,
     /// Identifies this entry inside a playlist; needed to remove it again.
     pub set_video_id: Option<String>,
+    /// Browse ids of the first artist and of the album, for links to their pages.
+    pub artist_id: Option<String>,
+    pub album_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +37,28 @@ pub struct Collection {
     pub subtitle: String,
     pub thumbnail: Option<String>,
     pub kind: CollectionKind,
+}
+
+impl Track {
+    pub fn artist_page(&self) -> Option<Collection> {
+        Some(Collection {
+            browse_id: self.artist_id.clone()?,
+            title: self.artists.split(", ").next().unwrap_or_default().to_string(),
+            subtitle: String::new(),
+            thumbnail: None,
+            kind: CollectionKind::Artist,
+        })
+    }
+
+    pub fn album_page(&self) -> Option<Collection> {
+        Some(Collection {
+            browse_id: self.album_id.clone()?,
+            title: self.album.clone().unwrap_or_default(),
+            subtitle: self.artists.clone(),
+            thumbnail: self.thumbnail.clone(),
+            kind: CollectionKind::Album,
+        })
+    }
 }
 
 impl Collection {
@@ -125,6 +150,18 @@ pub fn browse_request(browse_id: &str) -> (&'static str, Value) {
 
 pub fn home_request() -> (&'static str, Value) {
     browse_request("FEmusic_home")
+}
+
+pub fn explore_request() -> (&'static str, Value) {
+    browse_request("FEmusic_explore")
+}
+
+pub const HISTORY_ID: &str = "FEmusic_history";
+pub const LIKED_SONGS_ID: &str = "VLLM";
+
+/// Every song on a page, across all of its sections (the history has one per day).
+pub fn parse_all_tracks(response: &Value) -> Vec<Track> {
+    tracks(parse_items(response))
 }
 
 pub fn library_playlists_request() -> (&'static str, Value) {
@@ -300,11 +337,19 @@ fn is_duration(text: &str) -> bool {
 /// Words the website puts in front of subtitles in mixed lists.
 const TYPE_WORDS: &[&str] = &["Song", "Video", "Episode", "Titel", "Single", "EP", "Album", "Playlist"];
 
+#[derive(Default)]
+struct Byline {
+    artists: String,
+    album: Option<String>,
+    duration: Option<String>,
+    artist_id: Option<String>,
+    album_id: Option<String>,
+}
+
 /// Splits subtitle runs ("Artist • Album • 3:45") into artists, album and duration.
-fn split_byline(runs: &[&Value]) -> (String, Option<String>, Option<String>) {
+fn split_byline(runs: &[&Value]) -> Byline {
     let mut artists = Vec::new();
-    let mut album = None;
-    let mut duration = None;
+    let mut byline = Byline::default();
     for run in runs {
         let Some(t) = run.get("text").and_then(Value::as_str) else { continue };
         let t = t.trim();
@@ -312,10 +357,19 @@ fn split_byline(runs: &[&Value]) -> (String, Option<String>, Option<String>) {
             continue;
         }
         let endpoint = run.get("navigationEndpoint");
+        let browse_id = || endpoint.and_then(|e| str_at(e, &["browseEndpoint", "browseId"]));
         match endpoint.and_then(page_type) {
-            Some("MUSIC_PAGE_TYPE_ALBUM") => album = Some(t.to_string()),
-            Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL") => artists.push(t.to_string()),
-            _ if is_duration(t) => duration = Some(t.to_string()),
+            Some("MUSIC_PAGE_TYPE_ALBUM") => {
+                byline.album = Some(t.to_string());
+                byline.album_id = browse_id();
+            }
+            Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL") => {
+                if byline.artist_id.is_none() {
+                    byline.artist_id = browse_id();
+                }
+                artists.push(t.to_string());
+            }
+            _ if is_duration(t) => byline.duration = Some(t.to_string()),
             _ if endpoint.is_none() && artists.is_empty() && !TYPE_WORDS.contains(&t) && !t.contains("views") && !t.contains("Aufrufe") && !t.chars().all(|c| c.is_ascii_digit()) => {
                 // Artists without a channel link are plain text.
                 artists.push(t.to_string());
@@ -323,7 +377,8 @@ fn split_byline(runs: &[&Value]) -> (String, Option<String>, Option<String>) {
             _ => {}
         }
     }
-    (artists.join(", "), album, duration)
+    byline.artists = artists.join(", ");
+    byline
 }
 
 fn runs_of(value: Option<&Value>) -> Vec<&Value> {
@@ -368,20 +423,22 @@ fn parse_list_item(item: &Value) -> Option<ShelfItem> {
         for index in 1..item.get("flexColumns").and_then(Value::as_array).map_or(0, Vec::len) {
             runs.extend(runs_of(flex_column(item, index)));
         }
-        let (artists, album, mut duration) = split_byline(&runs);
-        if duration.is_none() {
-            duration = path(item, &["fixedColumns", "0", "musicResponsiveListItemFixedColumnRenderer", "text"])
+        let mut byline = split_byline(&runs);
+        if byline.duration.is_none() {
+            byline.duration = path(item, &["fixedColumns", "0", "musicResponsiveListItemFixedColumnRenderer", "text"])
                 .map(|t| text(Some(t)))
                 .filter(|t| !t.is_empty());
         }
         return Some(ShelfItem::Track(Track {
             video_id,
             title,
-            artists,
-            album,
-            duration,
+            artists: byline.artists,
+            album: byline.album,
+            duration: byline.duration,
             thumbnail: thumb,
             set_video_id: str_at(item, &["playlistItemData", "playlistSetVideoId"]),
+            artist_id: byline.artist_id,
+            album_id: byline.album_id,
         }));
     }
 
@@ -410,15 +467,17 @@ fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {
 
     if let Some(watch) = endpoint.get("watchEndpoint") {
         let video_id = watch.get("videoId")?.as_str()?.to_string();
-        let (artists, album, duration) = split_byline(&subtitle_runs);
+        let byline = split_byline(&subtitle_runs);
         return Some(ShelfItem::Track(Track {
             video_id,
             title,
-            artists: if artists.is_empty() { text(item.get("subtitle")) } else { artists },
-            album,
-            duration,
+            artists: if byline.artists.is_empty() { text(item.get("subtitle")) } else { byline.artists },
+            album: byline.album,
+            duration: byline.duration,
             thumbnail: thumb,
             set_video_id: None,
+            artist_id: byline.artist_id,
+            album_id: byline.album_id,
         }));
     }
 
@@ -581,15 +640,17 @@ pub fn parse_next(response: &Value) -> WatchNext {
         .into_iter()
         .filter_map(|item| {
             let video_id = item.get("videoId")?.as_str()?.to_string();
-            let (artists, album, _) = split_byline(&runs_of(item.get("longBylineText")));
+            let byline = split_byline(&runs_of(item.get("longBylineText")));
             Some(Track {
                 video_id,
                 title: text(item.get("title")),
-                artists: if artists.is_empty() { text(item.get("shortBylineText")) } else { artists },
-                album,
+                artists: if byline.artists.is_empty() { text(item.get("shortBylineText")) } else { byline.artists },
+                album: byline.album,
                 duration: Some(text(item.get("lengthText"))).filter(|t| !t.is_empty()),
                 thumbnail: thumbnail(item),
                 set_video_id: None,
+                artist_id: byline.artist_id,
+                album_id: byline.album_id,
             })
         })
         .collect();
@@ -635,17 +696,19 @@ mod tests {
     #[test]
     fn byline_split() {
         let runs = json!([
-            { "text": "Daft Punk", "navigationEndpoint": { "browseEndpoint": { "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+            { "text": "Daft Punk", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_artist", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
             { "text": " • " },
-            { "text": "Discovery", "navigationEndpoint": { "browseEndpoint": { "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" } } } } },
+            { "text": "Discovery", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPRE_album", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" } } } } },
             { "text": " • " },
             { "text": "5:20" }
         ]);
         let runs: Vec<&Value> = runs.as_array().unwrap().iter().collect();
-        let (artists, album, duration) = split_byline(&runs);
-        assert_eq!(artists, "Daft Punk");
-        assert_eq!(album.as_deref(), Some("Discovery"));
-        assert_eq!(duration.as_deref(), Some("5:20"));
+        let byline = split_byline(&runs);
+        assert_eq!(byline.artists, "Daft Punk");
+        assert_eq!(byline.album.as_deref(), Some("Discovery"));
+        assert_eq!(byline.duration.as_deref(), Some("5:20"));
+        assert_eq!(byline.artist_id.as_deref(), Some("UC_artist"));
+        assert_eq!(byline.album_id.as_deref(), Some("MPRE_album"));
     }
 
     #[test]

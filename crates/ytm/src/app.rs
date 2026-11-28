@@ -8,8 +8,8 @@ use gpui_kit::component::{
     Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
-    scroll::ScrollableElement as _,
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+    scroll::{ScrollableElement as _, Scrollbar},
     slider::{Slider, SliderEvent, SliderState},
     spinner::Spinner,
 };
@@ -22,16 +22,50 @@ use crate::api::{self, Collection, CollectionKind, CollectionPage, LikeStatus, L
 use crate::bridge::{self, Bridge, BridgeEvent, PlayerState};
 use crate::media::{MediaCommand, SystemMedia};
 use crate::palette as p;
-use crate::settings::{Repeat, Settings};
+use crate::settings::{Repeat, SavedWindow, Settings};
 use crate::updater::{self, Release};
 use futures::StreamExt as _;
 
 #[derive(Clone, PartialEq)]
 enum Route {
     Home,
+    Explore,
     Search(String),
     Library,
     Collection(Collection),
+}
+
+/// A list of songs as shown on one page, with what clicking them should do.
+#[derive(Clone)]
+struct TrackList {
+    id: &'static str,
+    tracks: Rc<Vec<Track>>,
+    /// Plays the list as this playlist, so YouTube Music keeps its order.
+    playlist_id: Option<String>,
+    /// Songs can be removed from the playlist.
+    editable: bool,
+}
+
+type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+fn liked_songs() -> Collection {
+    Collection {
+        browse_id: api::LIKED_SONGS_ID.into(),
+        title: "Lieblingssongs".into(),
+        subtitle: String::new(),
+        thumbnail: None,
+        kind: CollectionKind::Playlist,
+    }
+}
+
+fn history() -> Collection {
+    Collection {
+        browse_id: api::HISTORY_ID.into(),
+        title: "Verlauf".into(),
+        subtitle: "Zuletzt gehört".into(),
+        thumbnail: None,
+        kind: CollectionKind::Other,
+    }
 }
 
 enum Load<T> {
@@ -82,6 +116,9 @@ pub struct YtmApp {
     overlay: Option<Overlay>,
 
     home: Load<Vec<Shelf>>,
+    explore: Load<Vec<Shelf>>,
+    /// Rows of the open collection page: header, songs, then carousels. Only visible rows render.
+    collection_list: ListState,
     library: Load<Rc<Vec<Collection>>>,
     search: Load<Rc<SearchResults>>,
     collection: Load<Rc<CollectionPage>>,
@@ -130,6 +167,7 @@ pub struct YtmApp {
     _media_task: Task<()>,
     update: UpdateState,
     _update_task: Task<()>,
+    _save_window_task: Task<()>,
 }
 
 impl YtmApp {
@@ -160,6 +198,7 @@ impl YtmApp {
 
         let subscriptions = vec![
             cx.subscribe_in(&bridge, window, Self::on_bridge_event),
+            cx.observe_window_bounds(window, |this, window, cx| this.remember_window(window, cx)),
             cx.subscribe_in(&search_input, window, Self::on_search_input),
             cx.subscribe_in(&new_playlist_input, window, |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
@@ -208,6 +247,8 @@ impl YtmApp {
             signed_in: false,
             overlay: None,
             home: Load::Idle,
+            explore: Load::Idle,
+            collection_list: ListState::new(0, ListAlignment::Top, px(600.)),
             library: Load::Idle,
             search: Load::Idle,
             collection: Load::Idle,
@@ -231,6 +272,7 @@ impl YtmApp {
             _media_task: media_task,
             update: UpdateState::Idle,
             _update_task: Task::ready(()),
+            _save_window_task: Task::ready(()),
             like: None,
             progress,
             volume,
@@ -290,6 +332,7 @@ impl YtmApp {
                             }
                         })
                         .detach();
+                        self.load_explore(cx);
                         self.navigate(Route::Search(query.clone()), cx);
                         let request = self.request(api::suggestions_request(&query[..query.len().min(4)]), cx);
                         cx.spawn(async move |_, _| match request.await {
@@ -341,6 +384,32 @@ impl YtmApp {
             }
         }
         cx.notify();
+    }
+
+    /// Saves the window's place half a second after it stops moving.
+    fn remember_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) => (bounds, true),
+            WindowBounds::Fullscreen(_) => return,
+        };
+        let saved = SavedWindow {
+            x: bounds.origin.x.into(),
+            y: bounds.origin.y.into(),
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+            maximized,
+        };
+        self._save_window_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            this.update(cx, |this, _| {
+                if this.settings.window != Some(saved) {
+                    this.settings.window = Some(saved);
+                    this.settings.save();
+                }
+            })
+            .ok();
+        });
     }
 
     fn show_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -402,6 +471,48 @@ impl YtmApp {
         .detach();
     }
 
+    fn load_explore(&mut self, cx: &mut Context<Self>) {
+        self.explore = Load::Loading;
+        let request = self.request(api::explore_request(), cx);
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                this.explore = match result {
+                    Ok(value) => {
+                        let shelves = api::parse_home(&value);
+                        log::info!("explore: {:?}", shelves.iter().map(|s| format!("{} ({})", s.title, s.items.len())).collect::<Vec<_>>());
+                        Load::Ready(shelves)
+                    }
+                    Err(err) => Load::Failed(err.to_string()),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Keeps the virtual list's row count in step with the open page.
+    fn sync_collection_list(&self) {
+        let count = match &self.collection {
+            Load::Ready(page) => 1 + page.tracks.len() + page.shelves.len(),
+            _ => 0,
+        };
+        if count != self.collection_list.item_count() {
+            if count < self.collection_list.item_count() || self.collection_list.item_count() == 0 {
+                self.collection_list.reset(count);
+            } else {
+                let old = self.collection_list.item_count();
+                // Rows were added before the carousels: re-measure from the first new song on.
+                let first_new = match &self.collection {
+                    Load::Ready(page) => (1 + page.tracks.len()).saturating_sub(count - old).min(old),
+                    _ => old,
+                };
+                self.collection_list.splice(first_new..old, count - first_new);
+            }
+        }
+    }
+
     fn load_library(&mut self, cx: &mut Context<Self>) {
         if !self.signed_in {
             self.library = Load::Idle;
@@ -445,6 +556,11 @@ impl YtmApp {
             Route::Search(query) => self.run_search(query, cx),
             Route::Collection(collection) => self.load_collection(collection, cx),
             Route::Library => self.load_library(cx),
+            Route::Explore => {
+                if !matches!(self.explore, Load::Ready(_)) {
+                    self.load_explore(cx);
+                }
+            }
             Route::Home => {}
         }
         cx.notify();
@@ -500,6 +616,11 @@ impl YtmApp {
                 this.collection = match result {
                     Ok(value) => {
                         let mut page = api::parse_collection(&value);
+                        if collection.browse_id == api::HISTORY_ID {
+                            page.tracks = api::parse_all_tracks(&value);
+                            page.continuation = None;
+                            page.shelves.clear();
+                        }
                         if page.title.is_empty() {
                             page.title = collection.title.clone();
                         }
@@ -518,6 +639,9 @@ impl YtmApp {
                     }
                     Err(err) => Load::Failed(err.to_string()),
                 };
+                // A new page starts at the top with fresh row measurements.
+                this.collection_list.reset(0);
+                this.sync_collection_list();
                 cx.notify();
             })
             .ok();
@@ -1162,6 +1286,7 @@ impl YtmApp {
                     .gap_0p5()
                     .px_2()
                     .child(nav("nav-home", Lucide::House, "Start", Route::Home, self.route == Route::Home, cx))
+                    .child(nav("nav-explore", Lucide::Compass, "Entdecken", Route::Explore, self.route == Route::Explore, cx))
                     .child(nav(
                         "nav-library",
                         Lucide::Library,
@@ -1169,7 +1294,15 @@ impl YtmApp {
                         Route::Library,
                         self.route == Route::Library,
                         cx,
-                    )),
+                    ))
+                    .when(self.signed_in, |d| {
+                        let liked = Route::Collection(liked_songs());
+                        let recent = Route::Collection(history());
+                        let liked_active = self.route == liked;
+                        let recent_active = self.route == recent;
+                        d.child(nav("nav-liked", Lucide::Heart, "Lieblingssongs", liked, liked_active, cx))
+                            .child(nav("nav-history", Lucide::Clock, "Verlauf", recent, recent_active, cx))
+                    }),
             )
             .child(
                 div()
@@ -1324,11 +1457,18 @@ impl YtmApp {
                     .child(div().text_sm().text_color(p::muted()).child("Verbinde mit YouTube Music …")),
             );
         }
+        if let (Route::Collection(_), Load::Ready(_)) = (&self.route, &self.collection) {
+            return self.render_collection_list(cx);
+        }
         let body = match &self.route {
             Route::Home => self.render_home(cx),
+            Route::Explore => self.render_explore(cx),
             Route::Search(query) => self.render_search(query, cx),
             Route::Library => self.render_library(cx),
-            Route::Collection(collection) => self.render_collection(collection, cx),
+            Route::Collection(_) => match &self.collection {
+                Load::Failed(err) => error_view(err),
+                _ => loading(),
+            },
         };
         div()
             .id("content")
@@ -1380,6 +1520,20 @@ impl YtmApp {
                 .gap_8()
                 .child(heading(if self.signed_in { "Für dich" } else { "Entdecken" }))
                 .children(shelves.iter().enumerate().map(|(ix, shelf)| self.render_shelf(ix, shelf, cx)))
+                .into_any_element(),
+            Load::Failed(err) => error_view(err),
+            _ => loading(),
+        }
+    }
+
+    fn render_explore(&self, cx: &mut Context<Self>) -> AnyElement {
+        match &self.explore {
+            Load::Ready(shelves) => div()
+                .flex()
+                .flex_col()
+                .gap_8()
+                .child(heading("Entdecken"))
+                .children(shelves.iter().enumerate().map(|(ix, shelf)| self.render_shelf(500 + ix, shelf, cx)))
                 .into_any_element(),
             Load::Failed(err) => error_view(err),
             _ => loading(),
@@ -1487,7 +1641,15 @@ impl YtmApp {
                         )
                     })
                     .child(section_label("songs"))
-                    .child(self.render_track_list("search", tracks, None, false, cx))
+                    .child(self.render_track_list(
+                        &TrackList {
+                            id: "search",
+                            tracks,
+                            playlist_id: None,
+                            editable: false,
+                        },
+                        cx,
+                    ))
                     .into_any_element()
             }
             Load::Failed(err) => error_view(err),
@@ -1522,216 +1684,302 @@ impl YtmApp {
         }
     }
 
-    fn render_collection(&self, collection: &Collection, cx: &mut Context<Self>) -> AnyElement {
-        match &self.collection {
-            Load::Ready(page) => {
-                let tracks = Rc::new(page.tracks.clone());
-                let playlist_id = collection.playlist_id().map(str::to_string);
-                let editable = playlist_id.is_some() && self.signed_in;
-                let play_all = {
-                    let tracks = tracks.clone();
-                    let playlist_id = playlist_id.clone();
-                    cx.listener(move |this, _, _, cx| {
-                        if !tracks.is_empty() {
-                            this.play_list(tracks.clone(), 0, playlist_id.clone(), cx);
-                        }
-                    })
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap_6()
-                            .child(cover(page.thumbnail.clone(), 168., collection.kind == CollectionKind::Artist))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(section_label(match collection.kind {
-                                        CollectionKind::Album => "album",
-                                        CollectionKind::Artist => "artist",
-                                        _ => "playlist",
-                                    }))
-                                    .child(div().text_3xl().font_weight(FontWeight::BOLD).text_color(p::text()).child(page.title.clone()))
-                                    .child(div().text_sm().text_color(p::muted()).child(page.subtitle.clone()))
-                                    .child(
-                                        div().mt_2().flex().gap_2().child(
-                                            Button::new("play-all")
-                                                .primary()
-                                                .small()
-                                                .icon(IconName::Play)
-                                                .label("Abspielen")
-                                                .disabled(tracks.is_empty())
-                                                .on_click(play_all),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(self.render_track_list("collection", tracks, playlist_id, editable, cx))
-                    .children(page.shelves.iter().enumerate().map(|(ix, shelf)| self.render_shelf(1000 + ix, shelf, cx)))
-                    .into_any_element()
-            }
-            Load::Failed(err) => error_view(err),
-            _ => loading(),
+    fn collection_track_list(&self, collection: &Collection, page: &CollectionPage) -> TrackList {
+        let playlist_id = collection.playlist_id().map(str::to_string);
+        TrackList {
+            id: "collection",
+            tracks: Rc::new(page.tracks.clone()),
+            editable: playlist_id.is_some() && self.signed_in,
+            playlist_id,
         }
     }
 
-    fn render_track_list(
-        &self,
-        id: &'static str,
-        tracks: Rc<Vec<Track>>,
-        playlist_id: Option<String>,
-        editable: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if tracks.is_empty() {
+    /// The open album, playlist or artist as one virtual list.
+    fn render_collection_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.sync_collection_list();
+        let this = cx.entity();
+        div()
+            .relative()
+            .size_full()
+            .child(
+                list(self.collection_list.clone(), move |ix, window, cx| {
+                    this.update(cx, |this, cx| this.render_collection_item(ix, window, cx))
+                })
+                .size_full(),
+            )
+            .child(Scrollbar::vertical(&self.collection_list))
+            .into_any_element()
+    }
+
+    fn render_collection_item(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (Route::Collection(collection), Load::Ready(page)) = (&self.route, &self.collection) else {
+            return div().into_any_element();
+        };
+        let (collection, page) = (collection.clone(), page.clone());
+        let track_count = page.tracks.len();
+        let body = if ix == 0 {
+            self.render_collection_header(&collection, &page, cx)
+        } else if ix <= track_count {
+            let list = self.collection_track_list(&collection, &page);
+            self.render_track_row(&list, ix - 1, cx)
+        } else if let Some(shelf) = page.shelves.get(ix - 1 - track_count) {
+            div().pt_8().child(self.render_shelf(1000 + ix, shelf, cx)).into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let last = ix + 1 == 1 + track_count + page.shelves.len();
+        div().px_8().when(ix == 0, |d| d.pt_6()).when(last, |d| d.pb_8()).child(body).into_any_element()
+    }
+
+    fn render_collection_header(&self, collection: &Collection, page: &CollectionPage, cx: &mut Context<Self>) -> AnyElement {
+        let list = self.collection_track_list(collection, page);
+        let tracks = list.tracks.clone();
+        let playlist_id = list.playlist_id.clone();
+        let play_all = cx.listener(move |this, _, _, cx| {
+            if !tracks.is_empty() {
+                this.play_list(tracks.clone(), 0, playlist_id.clone(), cx);
+            }
+        });
+        let shuffle_tracks = list.tracks.clone();
+        let shuffle_playlist = list.playlist_id.clone();
+        let shuffle_all = cx.listener(move |this, _, _, cx| {
+            if shuffle_tracks.is_empty() {
+                return;
+            }
+            if !this.settings.shuffle {
+                this.toggle_shuffle(cx);
+            }
+            let start = fastrand::usize(..shuffle_tracks.len());
+            this.play_list(shuffle_tracks.clone(), start, shuffle_playlist.clone(), cx);
+        });
+        let count = if page.tracks.is_empty() { String::new() } else { format!("{} songs", page.tracks.len()) };
+        div()
+            .flex()
+            .items_end()
+            .gap_6()
+            .pb_6()
+            .child(cover(page.thumbnail.clone(), 168., collection.kind == CollectionKind::Artist))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .min_w_0()
+                    .child(section_label(match collection.kind {
+                        CollectionKind::Album => "album",
+                        CollectionKind::Artist => "artist",
+                        CollectionKind::Playlist => "playlist",
+                        CollectionKind::Other => "liste",
+                    }))
+                    .child(div().text_3xl().font_weight(FontWeight::BOLD).text_color(p::text()).child(page.title.clone()))
+                    .child(div().text_sm().text_color(p::muted()).child(page.subtitle.clone()))
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("play-all")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Play)
+                                    .label("Abspielen")
+                                    .disabled(page.tracks.is_empty())
+                                    .on_click(play_all),
+                            )
+                            .child(
+                                Button::new("shuffle-all")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(Lucide::Shuffle))
+                                    .label("Zufall")
+                                    .disabled(page.tracks.is_empty())
+                                    .on_click(shuffle_all),
+                            )
+                            .child(div().ml_2().font_family(p::MONO).text_xs().text_color(p::faint()).child(count)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_track_list(&self, list: &TrackList, cx: &mut Context<Self>) -> AnyElement {
+        if list.tracks.is_empty() {
             return empty("Keine Songs gefunden.");
         }
-        let current = self.current().map(|t| t.video_id.clone());
+        div()
+            .flex()
+            .flex_col()
+            .children((0..list.tracks.len()).map(|ix| self.render_track_row(list, ix, cx)))
+            .into_any_element()
+    }
+
+    /// What a song's menu offers; shared by its "…" button and right-click.
+    fn track_menu(&self, track: &Track, remove_from: Option<String>, cx: &mut Context<Self>) -> MenuBuilder {
         let this = cx.entity().downgrade();
         let playlists = match &self.library {
             Load::Ready(list) => list.clone(),
             _ => Rc::new(Vec::new()),
         };
+        let signed_in = self.signed_in;
+        let track = track.clone();
+        Rc::new(move |menu, window, cx| {
+            let item = |label: &'static str, action: Rc<dyn Fn(&mut YtmApp, &mut Window, &mut Context<YtmApp>)>| {
+                let this = this.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let action = action.clone();
+                    this.update(cx, |this, cx| action(this, window, cx)).ok();
+                })
+            };
+            let t = track.clone();
+            let mut menu = menu.item(item("Als Nächstes spielen", Rc::new(move |this, _, cx| this.add_to_queue(t.clone(), cx))));
+            let t = track.clone();
+            menu = menu.item(item("Song-Radio starten", Rc::new(move |this, _, cx| this.play_radio(t.clone(), cx))));
+            if let Some(artist) = track.artist_page() {
+                menu = menu.separator().item(item(
+                    "Zum Künstler",
+                    Rc::new(move |this, _, cx| this.navigate(Route::Collection(artist.clone()), cx)),
+                ));
+            }
+            if let Some(album) = track.album_page() {
+                menu = menu.item(item("Zum Album", Rc::new(move |this, _, cx| this.navigate(Route::Collection(album.clone()), cx))));
+            }
+            if signed_in {
+                let playlists = playlists.clone();
+                let this = this.clone();
+                let track = track.clone();
+                menu = menu.separator().submenu("Zu Playlist hinzufügen", window, cx, move |mut sub, _, _| {
+                    let new_this = this.clone();
+                    let new_track = track.clone();
+                    sub = sub.item(PopupMenuItem::new("Neue Playlist …").on_click(move |_, window, cx| {
+                        new_this.update(cx, |this, cx| this.start_new_playlist(Some(new_track.clone()), window, cx)).ok();
+                    }));
+                    if !playlists.is_empty() {
+                        sub = sub.separator();
+                    }
+                    for playlist in playlists.iter() {
+                        let this = this.clone();
+                        let track = track.clone();
+                        let playlist = playlist.clone();
+                        sub = sub.item(PopupMenuItem::new(playlist.title.clone()).on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| this.add_to_playlist(playlist.clone(), track.clone(), cx)).ok();
+                        }));
+                    }
+                    sub
+                });
+            }
+            if let Some(playlist_id) = remove_from.clone().filter(|_| track.set_video_id.is_some()) {
+                let t = track.clone();
+                menu = menu.item(item(
+                    "Aus dieser Playlist entfernen",
+                    Rc::new(move |this, _, cx| this.remove_from_playlist(playlist_id.clone(), t.clone(), cx)),
+                ));
+            }
+            menu
+        })
+    }
+
+    fn render_track_row(&self, list: &TrackList, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(track) = list.tracks.get(ix) else { return div().into_any_element() };
+        let is_current = self.current().map(|t| t.video_id.as_str()) == Some(track.video_id.as_str());
+        let menu = self.track_menu(track, list.playlist_id.clone().filter(|_| list.editable), cx);
+        let id = list.id;
+        let tracks = list.tracks.clone();
+        let source = list.playlist_id.clone();
+
+        let artist_link = track.artist_page().map(|artist| {
+            div()
+                .id(ElementId::NamedInteger(format!("{id}-artist").into(), ix as u64))
+                .text_xs()
+                .truncate()
+                .text_color(p::muted())
+                .hover(|d| d.text_color(p::text()).underline())
+                .child(track.artists.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.navigate(Route::Collection(artist.clone()), cx);
+                }))
+                .into_any_element()
+        });
+        let album_link = match track.album_page() {
+            Some(album) => div()
+                .id(ElementId::NamedInteger(format!("{id}-album").into(), ix as u64))
+                .truncate()
+                .hover(|d| d.text_color(p::text()).underline())
+                .child(track.album.clone().unwrap_or_default())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.navigate(Route::Collection(album.clone()), cx);
+                }))
+                .into_any_element(),
+            None => div().truncate().child(track.album.clone().unwrap_or_default()).into_any_element(),
+        };
 
         div()
+            .id(ElementId::NamedInteger(id.into(), ix as u64))
             .flex()
-            .flex_col()
-            .children(tracks.iter().enumerate().map(|(ix, track)| {
-                let is_current = current.as_deref() == Some(track.video_id.as_str());
-                let list = tracks.clone();
-                let source = playlist_id.clone();
-                let row_track = track.clone();
-                let menu_this = this.clone();
-                let menu_playlists = playlists.clone();
-                let menu_playlist_id = playlist_id.clone().filter(|_| editable);
-                let signed_in = self.signed_in;
-
+            .items_center()
+            .gap_3()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(p::hover()))
+            .child(
                 div()
-                    .id(ElementId::NamedInteger(id.into(), ix as u64))
-                    .group("track-row")
+                    .w(px(32.))
+                    .flex_none()
+                    .font_family(p::MONO)
+                    .text_xs()
+                    .text_color(if is_current { p::accent() } else { p::faint() })
+                    .child(if is_current { "▶".to_string() } else { format!("{:02}", ix + 1) }),
+            )
+            .child(cover(track.thumbnail.clone(), 40., false))
+            .child(
+                div()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p::hover()))
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .w(px(28.))
-                            .flex_none()
-                            .font_family(p::MONO)
-                            .text_xs()
-                            .text_color(if is_current { p::accent() } else { p::faint() })
-                            .child(if is_current { "▶".to_string() } else { format!("{:02}", ix + 1) }),
-                    )
-                    .child(cover(track.thumbnail.clone(), 40., false))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .truncate()
-                                    .text_color(if is_current { p::accent() } else { p::text() })
-                                    .child(track.title.clone()),
-                            )
-                            .child(div().text_xs().truncate().text_color(p::muted()).child(track.artists.clone())),
-                    )
-                    .child(
-                        div()
-                            .w(px(220.))
-                            .flex_none()
-                            .text_xs()
+                            .text_sm()
                             .truncate()
-                            .text_color(p::faint())
-                            .child(track.album.clone().unwrap_or_default()),
+                            .text_color(if is_current { p::accent() } else { p::text() })
+                            .child(track.title.clone()),
                     )
-                    .child(
-                        div()
-                            .w(px(48.))
-                            .flex_none()
-                            .font_family(p::MONO)
-                            .text_xs()
-                            .text_color(p::faint())
-                            .child(track.duration.clone().unwrap_or_default()),
-                    )
-                    .child(
-                        Button::new(ElementId::NamedInteger(format!("{id}-menu").into(), ix as u64))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Ellipsis)
-                            .dropdown_menu(move |menu, window, cx| {
-                                let track = row_track.clone();
-                                let mut menu = menu.item(PopupMenuItem::new("Als Nächstes spielen").on_click({
-                                    let this = menu_this.clone();
-                                    let track = track.clone();
-                                    move |_, _, cx| {
-                                        this.update(cx, |this, cx| this.add_to_queue(track.clone(), cx)).ok();
-                                    }
-                                }));
-                                menu = menu.item(PopupMenuItem::new("Song-Radio starten").on_click({
-                                    let this = menu_this.clone();
-                                    let track = track.clone();
-                                    move |_, _, cx| {
-                                        this.update(cx, |this, cx| this.play_radio(track.clone(), cx)).ok();
-                                    }
-                                }));
-                                if signed_in && !menu_playlists.is_empty() {
-                                    let playlists = menu_playlists.clone();
-                                    let this = menu_this.clone();
-                                    let track = track.clone();
-                                    let new_this = menu_this.clone();
-                                    let new_track = track.clone();
-                                    menu = menu.separator().submenu("Zu Playlist hinzufügen", window, cx, move |mut sub, _, _| {
-                                        let np_this = new_this.clone();
-                                        let np_track = new_track.clone();
-                                        sub = sub
-                                            .item(PopupMenuItem::new("Neue Playlist …").on_click(move |_, window, cx| {
-                                                np_this.update(cx, |this, cx| this.start_new_playlist(Some(np_track.clone()), window, cx)).ok();
-                                            }))
-                                            .separator();
-                                        for playlist in playlists.iter() {
-                                            let this = this.clone();
-                                            let track = track.clone();
-                                            let playlist = playlist.clone();
-                                            sub = sub.item(PopupMenuItem::new(playlist.title.clone()).on_click(move |_, _, cx| {
-                                                this.update(cx, |this, cx| this.add_to_playlist(playlist.clone(), track.clone(), cx))
-                                                    .ok();
-                                            }));
-                                        }
-                                        sub
-                                    });
-                                }
-                                if let Some(playlist_id) = menu_playlist_id.clone().filter(|_| track.set_video_id.is_some()) {
-                                    let this = menu_this.clone();
-                                    menu = menu.item(PopupMenuItem::new("Aus dieser Playlist entfernen").on_click(move |_, _, cx| {
-                                        this.update(cx, |this, cx| this.remove_from_playlist(playlist_id.clone(), track.clone(), cx))
-                                            .ok();
-                                    }));
-                                }
-                                menu
-                            }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if source.is_some() || list.len() > 1 {
-                            this.play_list(list.clone(), ix, source.clone(), cx);
-                        } else {
-                            this.play_radio(list[ix].clone(), cx);
-                        }
-                    }))
+                    .child(artist_link.unwrap_or_else(|| {
+                        div().text_xs().truncate().text_color(p::muted()).child(track.artists.clone()).into_any_element()
+                    })),
+            )
+            .child(div().w(px(220.)).flex_none().text_xs().text_color(p::faint()).child(album_link))
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_none()
+                    .font_family(p::MONO)
+                    .text_xs()
+                    .text_color(p::faint())
+                    .child(track.duration.clone().unwrap_or_default()),
+            )
+            .child(
+                Button::new(ElementId::NamedInteger(format!("{id}-menu").into(), ix as u64))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ellipsis)
+                    .dropdown_menu({
+                        let menu = menu.clone();
+                        move |m, window, cx| menu(m, window, cx)
+                    }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if source.is_some() || tracks.len() > 1 {
+                    this.play_list(tracks.clone(), ix, source.clone(), cx);
+                } else {
+                    this.play_radio(tracks[ix].clone(), cx);
+                }
             }))
+            .context_menu(move |m, window, cx| menu(m, window, cx))
             .into_any_element()
     }
 
@@ -1875,25 +2123,43 @@ impl YtmApp {
                             .flex()
                             .flex_col()
                             .min_w_0()
-                            .child(
+                            .child({
+                                let album = track.as_ref().and_then(Track::album_page);
                                 div()
+                                    .id("now-title")
                                     .text_sm()
                                     .truncate()
                                     .text_color(p::text())
-                                    .child(track.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Nichts läuft".into())),
-                            )
+                                    .when(album.is_some(), |d| d.cursor_pointer().hover(|d| d.underline()))
+                                    .child(track.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Nichts läuft".into()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(album) = &album {
+                                            this.navigate(Route::Collection(album.clone()), cx);
+                                        }
+                                    }))
+                            })
                             .child(if self.player.ad {
                                 div()
                                     .font_family(p::MONO)
                                     .text_xs()
                                     .text_color(p::accent())
                                     .child("werbung · der song startet gleich")
+                                    .into_any_element()
                             } else {
+                                let artist = track.as_ref().and_then(Track::artist_page);
                                 div()
+                                    .id("now-artist")
                                     .text_xs()
                                     .truncate()
                                     .text_color(p::muted())
+                                    .when(artist.is_some(), |d| d.cursor_pointer().hover(|d| d.text_color(p::text()).underline()))
                                     .child(track.as_ref().map(|t| t.artists.clone()).unwrap_or_default())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(artist) = &artist {
+                                            this.navigate(Route::Collection(artist.clone()), cx);
+                                        }
+                                    }))
+                                    .into_any_element()
                             }),
                     )
                     .when(has_track, |d| {

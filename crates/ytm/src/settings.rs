@@ -24,12 +24,23 @@ impl Repeat {
     }
 }
 
+/// Where the main window was, in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindow {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub volume: u32,
     pub shuffle: bool,
     pub repeat: Repeat,
+    pub window: Option<SavedWindow>,
 }
 
 impl Default for Settings {
@@ -38,6 +49,7 @@ impl Default for Settings {
             volume: 100,
             shuffle: false,
             repeat: Repeat::Off,
+            window: None,
         }
     }
 }
