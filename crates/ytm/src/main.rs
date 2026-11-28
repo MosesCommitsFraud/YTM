@@ -6,15 +6,44 @@ mod app;
 mod assets;
 mod bridge;
 mod instance;
+mod media;
 mod palette;
+mod settings;
 
 use std::sync::Arc;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
+/// Drops one known, harmless message: while WebView2 is created, Windows delivers window
+/// messages that GPUI cannot handle yet and logs as "already borrowed" errors (about a
+/// hundred lines on every start). Everything else goes to env_logger.
+struct QuietLogger(env_logger::Logger);
+
+impl log::Log for QuietLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.0.matches(record) && !record.args().to_string().contains("RefCell already borrowed") {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+fn init_logging() {
+    let logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("ytm=info,warn")).build();
+    log::set_max_level(logger.filter());
+    let _ = log::set_boxed_logger(Box::new(QuietLogger(logger)));
+}
+
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("ytm=info,warn")).init();
+    init_logging();
 
     let Some(_instance) = instance::acquire() else {
         log::info!("YTM is already running");

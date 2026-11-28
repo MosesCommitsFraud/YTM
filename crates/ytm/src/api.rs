@@ -61,6 +61,16 @@ pub struct CollectionPage {
     pub subtitle: String,
     pub thumbnail: Option<String>,
     pub tracks: Vec<Track>,
+    /// Long playlists arrive in pages of about 100 songs.
+    pub continuation: Option<Continuation>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Continuation {
+    /// Current format: sent back in the request body.
+    Command(String),
+    /// Older format: sent as query parameters.
+    Legacy(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,6 +135,13 @@ pub fn next_request(video_id: &str, playlist_id: Option<&str>) -> (&'static str,
             "enablePersistentPlaylistPanel": true,
         }),
     )
+}
+
+pub fn continuation_request(continuation: &Continuation) -> (String, Value) {
+    match continuation {
+        Continuation::Command(token) => ("browse".into(), json!({ "continuation": token })),
+        Continuation::Legacy(token) => (format!("browse?ctoken={token}&continuation={token}&type=next"), json!({})),
+    }
 }
 
 pub fn like_request(video_id: &str, like: bool) -> (&'static str, Value) {
@@ -510,7 +527,30 @@ pub fn parse_collection(response: &Value) -> CollectionPage {
         subtitle,
         thumbnail: thumb,
         tracks,
+        continuation: find_continuation(list),
     }
+}
+
+fn find_continuation(value: &Value) -> Option<Continuation> {
+    if let Some(token) = first(value, "continuationItemRenderer")
+        .and_then(|c| first(c, "continuationCommand"))
+        .and_then(|c| c.get("token"))
+        .and_then(Value::as_str)
+    {
+        return Some(Continuation::Command(token.to_string()));
+    }
+    first(value, "nextContinuationData")
+        .and_then(|c| c.get("continuation"))
+        .and_then(Value::as_str)
+        .map(|token| Continuation::Legacy(token.to_string()))
+}
+
+/// The next page of a playlist: its songs and the token for the page after it.
+pub fn parse_continuation(response: &Value) -> (Vec<Track>, Option<Continuation>) {
+    let page = first(response, "appendContinuationItemsAction")
+        .or_else(|| first(response, "continuationContents"))
+        .unwrap_or(response);
+    (tracks(parse_items(page)), find_continuation(page))
 }
 
 pub fn parse_next(response: &Value) -> WatchNext {

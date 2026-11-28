@@ -58,7 +58,8 @@
       const auth = await authHeader();
       if (auth) headers["Authorization"] = auth;
 
-      const res = await fetch(`/youtubei/v1/${endpoint}?prettyPrint=false`, {
+      const join = endpoint.includes("?") ? "&" : "?";
+      const res = await fetch(`/youtubei/v1/${endpoint}${join}prettyPrint=false`, {
         method: "POST",
         credentials: "include",
         headers,

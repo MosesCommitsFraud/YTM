@@ -20,7 +20,10 @@ use serde_json::Value;
 
 use crate::api::{self, Collection, CollectionKind, CollectionPage, LikeStatus, SearchResults, Shelf, ShelfItem, Track};
 use crate::bridge::{self, Bridge, BridgeEvent, PlayerState};
+use crate::media::{MediaCommand, SystemMedia};
 use crate::palette as p;
+use crate::settings::{Repeat, Settings};
+use futures::StreamExt as _;
 
 #[derive(Clone, PartialEq)]
 enum Route {
@@ -93,6 +96,17 @@ pub struct YtmApp {
     _collection_task: Task<()>,
     _notice_task: Task<()>,
     _subscriptions: Vec<Subscription>,
+
+    settings: Settings,
+    /// The queue in its original order while shuffle is on.
+    unshuffled: Option<Rc<Vec<Track>>>,
+    focus_handle: FocusHandle,
+    system_media: Option<SystemMedia>,
+    /// What the OS media overlay last heard: (video id, playing, position bucket).
+    media_reported: Option<(String, bool, i64)>,
+    /// The song the overlay shows, and whether its duration was known then.
+    media_metadata: Option<(String, bool)>,
+    _media_task: Task<()>,
 }
 
 impl YtmApp {
@@ -100,7 +114,25 @@ impl YtmApp {
         let bridge = cx.new(|cx| Bridge::new(window, cx));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Songs, Alben, Künstler suchen"));
         let progress = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001).default_value(0.));
-        let volume = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(100.));
+        let settings = Settings::load();
+        let initial_volume = settings.volume.min(100);
+        let volume = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(initial_volume as f32));
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let (system_media, media_task) = match SystemMedia::new(window) {
+            Some((media, mut commands)) => {
+                let task = cx.spawn(async move |this, cx| {
+                    while let Some(command) = commands.next().await {
+                        if this.update(cx, |this, cx| this.on_media_command(command, cx)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                (Some(media), task)
+            }
+            None => (None, Task::ready(())),
+        };
 
         let subscriptions = vec![
             cx.subscribe_in(&bridge, window, Self::on_bridge_event),
@@ -121,6 +153,10 @@ impl YtmApp {
                 let percent = value.start().round() as u32;
                 this.player.volume = percent;
                 this.bridge.update(cx, |b, cx| b.set_volume(percent, cx));
+                if matches!(event, SliderEvent::Release(_)) {
+                    this.settings.volume = percent;
+                    this.settings.save();
+                }
                 cx.notify();
             }),
         ];
@@ -143,7 +179,14 @@ impl YtmApp {
             queue_index: None,
             queue_source: QueueSource::Radio,
             show_queue: false,
-            player: PlayerState { volume: 100, ..Default::default() },
+            player: PlayerState { volume: initial_volume, paused: true, ..Default::default() },
+            settings,
+            unshuffled: None,
+            focus_handle,
+            system_media,
+            media_reported: None,
+            media_metadata: None,
+            _media_task: media_task,
             like: None,
             progress,
             volume,
@@ -164,10 +207,10 @@ impl YtmApp {
 
     fn request(
         &mut self,
-        (endpoint, body): (&'static str, Value),
+        (endpoint, body): (&str, Value),
         cx: &mut Context<Self>,
     ) -> impl Future<Output = Result<Value>> + use<> {
-        self.bridge.update(cx, |b, cx| b.call(endpoint, body, cx))
+        self.bridge.update(cx, |b, cx| b.call(endpoint.as_ref(), body, cx))
     }
 
     fn on_bridge_event(&mut self, _: &Entity<Bridge>, event: &BridgeEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -235,6 +278,7 @@ impl YtmApp {
                     self.bridge.update(cx, |b, cx| b.seek(target, cx));
                 }
                 self.player = state.clone();
+                self.report_to_system(cx);
                 if self.seeking.is_none() {
                     let fraction = if state.duration > 0. { (state.time / state.duration) as f32 } else { 0. };
                     self.progress.update(cx, |s, cx| s.set_value(fraction, window, cx));
@@ -242,7 +286,11 @@ impl YtmApp {
             }
             BridgeEvent::Ended => {
                 log::info!("song ended, queue position {:?} of {}", self.queue_index, self.queue.len());
-                self.next(cx);
+                if self.settings.repeat == Repeat::One {
+                    self.play_current(cx);
+                } else {
+                    self.next(cx);
+                }
             }
         }
         cx.notify();
@@ -376,7 +424,8 @@ impl YtmApp {
                             if let Some(first) = results.tracks.first().cloned() {
                                 this.play_radio(first, cx);
                             }
-                            if let Some(c) = results.collections.iter().find(|c| c.kind == CollectionKind::Album).cloned() {
+                            let wanted = if std::env::var_os("YTM_SELFTEST_PLAYLIST").is_some() { CollectionKind::Playlist } else { CollectionKind::Album };
+                            if let Some(c) = results.collections.iter().find(|c| c.kind == wanted).cloned() {
                                 this.load_collection(c, cx);
                             }
                         }
@@ -395,6 +444,7 @@ impl YtmApp {
         let request = self.request(api::browse_request(&collection.browse_id), cx);
         self._collection_task = cx.spawn(async move |this, cx| {
             let result = request.await;
+            let mut continuation = None;
             this.update(cx, |this, cx| {
                 this.collection = match result {
                     Ok(value) => {
@@ -406,6 +456,7 @@ impl YtmApp {
                             page.thumbnail = collection.thumbnail.clone();
                         }
                         log::info!("collection '{}': {} tracks, subtitle '{}'", page.title, page.tracks.len(), page.subtitle);
+                        continuation = page.continuation.take();
                         Load::Ready(Rc::new(page))
                     }
                     Err(err) => Load::Failed(err.to_string()),
@@ -413,10 +464,53 @@ impl YtmApp {
                 cx.notify();
             })
             .ok();
+
+            // Fetch the remaining pages one after another; the list grows while it is shown.
+            let mut pages = 0;
+            while let Some(token) = continuation.take() {
+                pages += 1;
+                if pages > 100 {
+                    break;
+                }
+                let Ok(request) = this.update(cx, |this, cx| { let (endpoint, body) = api::continuation_request(&token); this.request((&endpoint, body), cx) }) else {
+                    return;
+                };
+                let value = match request.await {
+                    Ok(value) => value,
+                    Err(err) => {
+                        log::warn!("loading more songs failed: {err:#}");
+                        break;
+                    }
+                };
+                let (more, next) = api::parse_continuation(&value);
+                if more.is_empty() {
+                    break;
+                }
+                continuation = next;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let Load::Ready(page) = &this.collection else { return false };
+                        let mut page = (**page).clone();
+                        for mut track in more {
+                            if track.thumbnail.is_none() {
+                                track.thumbnail = page.thumbnail.clone();
+                            }
+                            page.tracks.push(track);
+                        }
+                        log::info!("collection '{}': now {} tracks", page.title, page.tracks.len());
+                        this.collection = Load::Ready(Rc::new(page));
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
         });
     }
 
-    fn on_search_input(&mut self, input: &Entity<InputState>, event: &InputEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_search_input(&mut self, input: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             InputEvent::Change => {
                 let query = input.read(cx).value().trim().to_string();
@@ -443,6 +537,7 @@ impl YtmApp {
             InputEvent::PressEnter { .. } => {
                 let query = input.read(cx).value().trim().to_string();
                 if !query.is_empty() {
+                    window.focus(&self.focus_handle, cx);
                     self.navigate(Route::Search(query), cx);
                 }
             }
@@ -458,6 +553,7 @@ impl YtmApp {
         self.search_input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
         self.suggestions.clear();
         self.show_suggestions = false;
+        window.focus(&self.focus_handle, cx);
         self.navigate(Route::Search(text), cx);
     }
 
@@ -471,6 +567,10 @@ impl YtmApp {
         self.queue = tracks;
         self.queue_index = Some(index);
         self.queue_source = QueueSource::List { playlist_id };
+        self.unshuffled = None;
+        if self.settings.shuffle {
+            self.shuffle_queue();
+        }
         self.play_current(cx);
     }
 
@@ -478,7 +578,101 @@ impl YtmApp {
         self.queue = Rc::new(vec![track]);
         self.queue_index = Some(0);
         self.queue_source = QueueSource::Radio;
+        self.unshuffled = None;
         self.play_current(cx);
+    }
+
+    /// Keeps the current song first and puts the rest of the queue in random order.
+    fn shuffle_queue(&mut self) {
+        let Some(index) = self.queue_index else { return };
+        let mut rest: Vec<Track> = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, t)| t.clone())
+            .collect();
+        fastrand::shuffle(&mut rest);
+        let mut queue = vec![self.queue[index].clone()];
+        queue.extend(rest);
+        self.unshuffled = Some(std::mem::replace(&mut self.queue, Rc::new(queue)));
+        self.queue_index = Some(0);
+    }
+
+    fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        self.settings.shuffle = !self.settings.shuffle;
+        self.settings.save();
+        if self.settings.shuffle {
+            self.shuffle_queue();
+        } else if let Some(original) = self.unshuffled.take() {
+            let current = self.current().map(|t| t.video_id.clone());
+            self.queue_index = current
+                .and_then(|id| original.iter().position(|t| t.video_id == id))
+                .or(self.queue_index);
+            self.queue = original;
+        }
+        cx.notify();
+    }
+
+    fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        self.settings.repeat = self.settings.repeat.next();
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn on_media_command(&mut self, command: MediaCommand, cx: &mut Context<Self>) {
+        match command {
+            MediaCommand::Toggle => self.toggle(cx),
+            MediaCommand::Play if self.player.paused => self.toggle(cx),
+            MediaCommand::Pause if !self.player.paused => self.toggle(cx),
+            MediaCommand::Play | MediaCommand::Pause => {}
+            MediaCommand::Next => self.next(cx),
+            MediaCommand::Previous => self.previous(cx),
+            MediaCommand::SeekTo(seconds) => self.bridge.update(cx, |b, cx| b.seek(seconds, cx)),
+        }
+    }
+
+    /// Tells the OS media overlay about the song and whether it plays, without flooding it.
+    fn report_to_system(&mut self, _cx: &mut Context<Self>) {
+        let Some(track) = self.current().cloned() else { return };
+        let Some(media) = self.system_media.as_mut() else { return };
+        let duration_known = self.player.duration > 0.;
+        let needs_metadata = match &self.media_metadata {
+            Some((id, had_duration)) => *id != track.video_id || (!had_duration && duration_known),
+            None => true,
+        };
+        if needs_metadata {
+            media.set_track(&track, self.player.duration);
+            self.media_metadata = Some((track.video_id.clone(), duration_known));
+        }
+        // Position updates every 10 s are enough for the overlay's progress bar.
+        let report = (track.video_id, !self.player.paused, (self.player.time / 10.) as i64);
+        if self.media_reported.as_ref() != Some(&report) {
+            media.set_playing(report.1, self.player.time);
+            self.media_reported = Some(report);
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let typing = self.search_input.read(cx).focus_handle(cx).is_focused(window);
+        let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
+        match keystroke.key.as_str() {
+            "space" if !typing && !keystroke.modifiers.modified() => self.toggle(cx),
+            "right" if ctrl && !typing => self.next(cx),
+            "left" if ctrl && !typing => self.previous(cx),
+            "k" | "f" | "l" if ctrl => {
+                self.search_input.update(cx, |state, cx| state.focus(window, cx));
+                self.show_suggestions = true;
+            }
+            "escape" if typing => {
+                window.focus(&self.focus_handle, cx);
+                self.show_suggestions = false;
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn play_current(&mut self, cx: &mut Context<Self>) {
@@ -529,6 +723,9 @@ impl YtmApp {
         let Some(index) = self.queue_index else { return };
         if index + 1 < self.queue.len() {
             self.queue_index = Some(index + 1);
+            self.play_current(cx);
+        } else if self.settings.repeat == Repeat::All && !self.queue.is_empty() {
+            self.queue_index = Some(0);
             self.play_current(cx);
         }
     }
@@ -1381,6 +1578,14 @@ impl YtmApp {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("shuffle")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(Lucide::Shuffle).when(self.settings.shuffle, |i| i.text_color(p::accent())))
+                                    .tooltip(if self.settings.shuffle { "Zufallswiedergabe aus" } else { "Zufallswiedergabe an" })
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
+                            )
+                            .child(
                                 Button::new("prev")
                                     .ghost()
                                     .small()
@@ -1416,6 +1621,21 @@ impl YtmApp {
                                     .icon(Icon::new(Lucide::SkipForward))
                                     .disabled(!has_track)
                                     .on_click(cx.listener(|this, _, _, cx| this.next(cx))),
+                            )
+                            .child(
+                                Button::new("repeat")
+                                    .ghost()
+                                    .small()
+                                    .icon(
+                                        Icon::new(if self.settings.repeat == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat })
+                                            .when(self.settings.repeat != Repeat::Off, |i| i.text_color(p::accent())),
+                                    )
+                                    .tooltip(match self.settings.repeat {
+                                        Repeat::Off => "Wiederholen: aus",
+                                        Repeat::All => "Wiederholen: alle",
+                                        Repeat::One => "Wiederholen: dieser Song",
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_repeat(cx))),
                             ),
                     )
                     .child(
@@ -1461,7 +1681,10 @@ impl Render for YtmApp {
         static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
         FIRST_FRAME.call_once(|| log::info!("first frame rendered"));
         let show_queue = self.show_queue && self.overlay.is_none() && !self.queue.is_empty();
+        let focus_handle = self.focus_handle.clone();
         div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .flex()
             .flex_col()
             .size_full()
@@ -1472,6 +1695,8 @@ impl Render for YtmApp {
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    // Clicking outside the search field gives the keyboard back to the player.
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&focus_handle, cx))
                     .child(self.render_sidebar(cx))
                     .child(
                         div()
