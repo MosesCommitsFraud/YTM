@@ -20,6 +20,15 @@ pub struct Track {
     /// Browse ids of the first artist and of the album, for links to their pages.
     pub artist_id: Option<String>,
     pub album_id: Option<String>,
+    /// Every artist with their own page, in order. Empty for songs saved before this existed.
+    #[serde(default)]
+    pub artist_links: Vec<ArtistLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ArtistLink {
+    pub name: String,
+    pub browse_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +49,37 @@ pub struct Collection {
 }
 
 impl Track {
+    /// The song on music.youtube.com, to share.
+    pub fn share_url(&self) -> String {
+        format!("https://music.youtube.com/watch?v={}", self.video_id)
+    }
+
+    /// Each artist and their page (if YouTube Music links one).
+    pub fn artist_pages(&self) -> Vec<(String, Option<Collection>)> {
+        let page = |name: &str, browse_id: Option<String>| {
+            browse_id.map(|browse_id| Collection {
+                browse_id,
+                title: name.to_string(),
+                subtitle: String::new(),
+                thumbnail: None,
+                kind: CollectionKind::Artist,
+            })
+        };
+        if self.artist_links.is_empty() {
+            return self
+                .artists
+                .split(", ")
+                .filter(|name| !name.is_empty())
+                .enumerate()
+                .map(|(ix, name)| (name.to_string(), page(name, if ix == 0 { self.artist_id.clone() } else { None })))
+                .collect();
+        }
+        self.artist_links
+            .iter()
+            .map(|link| (link.name.clone(), page(&link.name, link.browse_id.clone())))
+            .collect()
+    }
+
     pub fn artist_page(&self) -> Option<Collection> {
         Some(Collection {
             browse_id: self.artist_id.clone()?,
@@ -66,18 +106,31 @@ impl Collection {
     pub fn playlist_id(&self) -> Option<&str> {
         self.browse_id.strip_prefix("VL")
     }
+
+    /// The page on music.youtube.com, to share.
+    pub fn share_url(&self) -> String {
+        if let Some(list) = self.playlist_id() {
+            format!("https://music.youtube.com/playlist?list={list}")
+        } else if self.browse_id.starts_with("UC") {
+            format!("https://music.youtube.com/channel/{}", self.browse_id)
+        } else {
+            format!("https://music.youtube.com/browse/{}", self.browse_id)
+        }
+    }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ShelfItem {
     Track(Track),
     Collection(Collection),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Shelf {
     pub title: String,
     pub items: Vec<ShelfItem>,
+    /// The page behind the shelf's "More" button: browse id and params.
+    pub more: Option<(String, Option<String>)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -148,6 +201,19 @@ pub fn browse_request(browse_id: &str) -> (&'static str, Value) {
     ("browse", json!({ "browseId": browse_id }))
 }
 
+pub fn browse_with_params_request(browse_id: &str, params: Option<&str>) -> (&'static str, Value) {
+    let mut body = json!({ "browseId": browse_id });
+    if let Some(params) = params {
+        body["params"] = json!(params);
+    }
+    ("browse", body)
+}
+
+/// Everything on a shelf's "More" page, whatever its layout.
+pub fn parse_shelf_page(response: &Value) -> Vec<ShelfItem> {
+    parse_items(response)
+}
+
 pub fn home_request() -> (&'static str, Value) {
     browse_request("FEmusic_home")
 }
@@ -203,8 +269,38 @@ pub fn parse_created_playlist(response: &Value) -> Option<String> {
     response.get("playlistId").and_then(Value::as_str).map(str::to_string)
 }
 
-pub fn like_request(video_id: &str, like: bool) -> (&'static str, Value) {
-    let endpoint = if like { "like/like" } else { "like/removelike" };
+/// The signed-in Google account, as the website's account menu shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Account {
+    pub name: String,
+    pub handle: String,
+    pub photo: Option<String>,
+}
+
+pub fn account_request() -> (&'static str, Value) {
+    ("account/account_menu", json!({}))
+}
+
+pub fn parse_account(response: &Value) -> Option<Account> {
+    let header = first(response, "activeAccountHeaderRenderer")?;
+    let name = text(header.get("accountName"));
+    if name.is_empty() {
+        return None;
+    }
+    Some(Account {
+        name,
+        handle: text(header.get("channelHandle")),
+        photo: header.get("accountPhoto").and_then(thumbnail),
+    })
+}
+
+/// Likes, dislikes or clears the rating of a song.
+pub fn rate_request(video_id: &str, status: LikeStatus) -> (&'static str, Value) {
+    let endpoint = match status {
+        LikeStatus::Like => "like/like",
+        LikeStatus::Dislike => "like/dislike",
+        LikeStatus::Indifferent => "like/removelike",
+    };
     (endpoint, json!({ "target": { "videoId": video_id } }))
 }
 
@@ -344,6 +440,7 @@ struct Byline {
     duration: Option<String>,
     artist_id: Option<String>,
     album_id: Option<String>,
+    artist_links: Vec<ArtistLink>,
 }
 
 /// Splits subtitle runs ("Artist • Album • 3:45") into artists, album and duration.
@@ -367,11 +464,19 @@ fn split_byline(runs: &[&Value]) -> Byline {
                 if byline.artist_id.is_none() {
                     byline.artist_id = browse_id();
                 }
+                byline.artist_links.push(ArtistLink {
+                    name: t.to_string(),
+                    browse_id: browse_id(),
+                });
                 artists.push(t.to_string());
             }
             _ if is_duration(t) => byline.duration = Some(t.to_string()),
             _ if endpoint.is_none() && artists.is_empty() && !TYPE_WORDS.contains(&t) && !t.contains("views") && !t.contains("Aufrufe") && !t.chars().all(|c| c.is_ascii_digit()) => {
                 // Artists without a channel link are plain text.
+                byline.artist_links.push(ArtistLink {
+                    name: t.to_string(),
+                    browse_id: None,
+                });
                 artists.push(t.to_string());
             }
             _ => {}
@@ -439,6 +544,7 @@ fn parse_list_item(item: &Value) -> Option<ShelfItem> {
             set_video_id: str_at(item, &["playlistItemData", "playlistSetVideoId"]),
             artist_id: byline.artist_id,
             album_id: byline.album_id,
+            artist_links: byline.artist_links.clone(),
         }));
     }
 
@@ -478,6 +584,7 @@ fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {
             set_video_id: None,
             artist_id: byline.artist_id,
             album_id: byline.album_id,
+            artist_links: byline.artist_links.clone(),
         }));
     }
 
@@ -554,13 +661,38 @@ pub fn parse_search(songs: &Value, all_results: &Value) -> SearchResults {
     }
 }
 
+/// The token for the next part of the start page, which YouTube Music loads while you scroll.
+pub fn home_continuation(response: &Value) -> Option<Continuation> {
+    let list = first(response, "sectionListContinuation").or_else(|| first(response, "sectionListRenderer"))?;
+    // Only the list's own token: carousels inside it do not page.
+    let own = list
+        .get("continuations")
+        .map(|c| json!({ "continuations": c }))
+        .or_else(|| {
+            list.get("contents")
+                .and_then(Value::as_array)
+                .and_then(|items| items.last())
+                .filter(|item| item.get("continuationItemRenderer").is_some())
+                .cloned()
+        })?;
+    find_continuation(&own)
+}
+
 pub fn parse_home(response: &Value) -> Vec<Shelf> {
     all(response, "musicCarouselShelfRenderer")
         .into_iter()
         .filter_map(|shelf| {
-            let title = text(first(shelf.get("header")?, "title"));
+            let header = shelf.get("header")?;
+            let title = text(first(header, "title"));
             let items = parse_items(shelf.get("contents")?);
-            (!items.is_empty()).then_some(Shelf { title, items })
+            let more = first(header, "moreContentButton")
+                .and_then(|button| first(button, "browseEndpoint"))
+                .and_then(|endpoint| {
+                    let id = endpoint.get("browseId")?.as_str()?.to_string();
+                    let params = endpoint.get("params").and_then(Value::as_str).map(str::to_string);
+                    Some((id, params))
+                });
+            (!items.is_empty()).then_some(Shelf { title, items, more })
         })
         .collect()
 }
@@ -651,6 +783,7 @@ pub fn parse_next(response: &Value) -> WatchNext {
                 set_video_id: None,
                 artist_id: byline.artist_id,
                 album_id: byline.album_id,
+                artist_links: byline.artist_links.clone(),
             })
         })
         .collect();
@@ -709,6 +842,8 @@ mod tests {
         assert_eq!(byline.duration.as_deref(), Some("5:20"));
         assert_eq!(byline.artist_id.as_deref(), Some("UC_artist"));
         assert_eq!(byline.album_id.as_deref(), Some("MPRE_album"));
+        assert_eq!(byline.artist_links.len(), 1);
+        assert_eq!(byline.artist_links[0].browse_id.as_deref(), Some("UC_artist"));
     }
 
     #[test]

@@ -21,6 +21,76 @@
     return;
   }
 
+  // The app owns media keys and the Windows media overlay. If the page registered its own
+  // media session, "next" there would follow YouTube's queue instead of the app's.
+  try {
+    const session = navigator.mediaSession;
+    if (session) {
+      session.setActionHandler = () => {};
+      Object.defineProperty(session, "metadata", { configurable: true, get: () => null, set: () => {} });
+      Object.defineProperty(session, "playbackState", { configurable: true, get: () => "none", set: () => {} });
+    }
+  } catch (_) {}
+
+  // Settings from the app; `window.__ytmConfig` is set by a script that runs first.
+  const app = () => window.__ytmConfig || {};
+
+  // ---- ad blocker (mod) ------------------------------------------------------
+  // Removes the ad schedule from the player's data before the page reads it, the same
+  // way content blockers' "json-prune" does. Ads that still get through are skipped.
+  if (app().adblock) {
+    const AD_KEYS = ["adPlacements", "adSlots", "playerAds", "adBreakHeartbeatParams"];
+    const prune = (value) => {
+      if (value && typeof value === "object") {
+        for (const key of AD_KEYS) {
+          if (key in value) delete value[key];
+        }
+        if (value.playerResponse) prune(value.playerResponse);
+      }
+      return value;
+    };
+    const parse = JSON.parse;
+    JSON.parse = function (...args) {
+      const value = parse.apply(this, args);
+      return value && typeof value === "object" && AD_KEYS.some((k) => k in value) ? prune(value) : value;
+    };
+    const json = Response.prototype.json;
+    Response.prototype.json = function (...args) {
+      return json.apply(this, args).then(prune);
+    };
+    let initial;
+    try {
+      Object.defineProperty(window, "ytInitialPlayerResponse", {
+        configurable: true,
+        get: () => initial,
+        set: (value) => {
+          initial = prune(value);
+        },
+      });
+    } catch (_) {}
+  }
+
+  // ---- exponential volume (mod) ----------------------------------------------
+  // The page and the app keep thinking in linear volume; the speakers get volume^3, which
+  // gives finer control at low levels (as in the old app, after PulseAudio's curve).
+  if (app().exponentialVolume) {
+    const EXPONENT = 3;
+    const native = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "volume");
+    const wanted = new WeakMap();
+    Object.defineProperty(HTMLMediaElement.prototype, "volume", {
+      configurable: true,
+      get() {
+        const linear = native.get.call(this) ** (1 / EXPONENT);
+        const stored = wanted.get(this);
+        return stored !== undefined && Math.abs(stored - linear) < 0.01 ? stored : linear;
+      },
+      set(value) {
+        wanted.set(this, value);
+        native.set.call(this, value ** EXPONENT);
+      },
+    });
+  }
+
   const cfg = (key, fallback) => {
     try {
       const value = window.ytcfg && window.ytcfg.get(key);
@@ -118,18 +188,65 @@
     }
   }
 
+  // Ads the pruning missed: play them at 16x, muted, and press "skip" when it appears.
+  let adMuted = false;
+  function handleAd() {
+    if (!app().adblock) return;
+    const v = video();
+    if (!v) return;
+    if (isAd()) {
+      if (v.playbackRate !== 16) v.playbackRate = 16;
+      if (!v.muted) {
+        v.muted = true;
+        adMuted = true;
+      }
+      const skip = document.querySelector(".ytp-ad-skip-button-modern, .ytp-ad-skip-button, .ytp-skip-ad-button");
+      if (skip) skip.click();
+    } else {
+      if (v.playbackRate === 16) v.playbackRate = 1;
+      if (adMuted) {
+        v.muted = false;
+        adMuted = false;
+      }
+    }
+  }
+
+  // When the account starts playing elsewhere (another browser, phone), YouTube pauses this
+  // page and says so in a dialog. Pass that text on, so the app can tell the user why.
+  let lastNotice = "";
+  function reportDialog() {
+    setTimeout(() => {
+      const dialogs = document.querySelectorAll("tp-yt-paper-dialog, ytmusic-message-renderer, yt-confirm-dialog-renderer");
+      for (const dialog of dialogs) {
+        const style = getComputedStyle(dialog);
+        const box = dialog.getBoundingClientRect();
+        const visible = style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
+        const text = (dialog.innerText || "").trim().replace(/\s+/g, " ");
+        if (visible && text && text !== lastNotice && text.length < 300) {
+          lastNotice = text;
+          post({ type: "notice", text });
+          return;
+        }
+      }
+    }, 700);
+  }
+
   let hooked = null;
   function hookVideo() {
     const v = video();
     if (!v || v === hooked) return;
     hooked = v;
     for (const ev of ["timeupdate", "play", "pause", "playing", "waiting", "loadedmetadata", "durationchange", "volumechange"]) {
-      v.addEventListener(ev, () => sendState(false));
+      v.addEventListener(ev, () => {
+        handleAd();
+        sendState(false);
+      });
     }
     for (const ev of ["loadedmetadata", "playing", "volumechange"]) {
       v.addEventListener(ev, applyVolume);
     }
     applyVolume();
+    v.addEventListener("pause", reportDialog);
     v.addEventListener("ended", () => {
       sendState(true);
       // The end of an ad is not the end of the song.
@@ -137,21 +254,40 @@
     });
   }
 
+  function openWatchPage(videoId, playlistId) {
+    post({ type: "navigating" });
+    const list = playlistId ? `&list=${encodeURIComponent(playlistId)}` : "";
+    location.assign(`/watch?v=${encodeURIComponent(videoId)}${list}`);
+  }
+
+  let playToken = 0;
   function play(videoId, playlistId) {
     const p = player();
     if (p && typeof p.loadVideoById === "function") {
+      const token = ++playToken;
       p.loadVideoById(videoId);
       setTimeout(() => {
         try {
           p.playVideo();
         } catch (_) {}
       }, 50);
+      // Signed in, the start page's player sometimes ignores the call: then open the watch page.
+      setTimeout(() => {
+        if (token !== playToken) return;
+        let current = null;
+        let state = -1;
+        try {
+          current = p.getVideoData().video_id;
+          state = p.getPlayerState();
+        } catch (_) {}
+        if (current !== videoId || (state !== 1 && state !== 3 && !isAd())) {
+          openWatchPage(videoId, playlistId);
+        }
+      }, 4000);
       return;
     }
     // No player yet (first play after start): open the watch page once.
-    post({ type: "navigating" });
-    const list = playlistId ? `&list=${encodeURIComponent(playlistId)}` : "";
-    location.assign(`/watch?v=${encodeURIComponent(videoId)}${list}`);
+    openWatchPage(videoId, playlistId);
   }
 
   function toggle() {

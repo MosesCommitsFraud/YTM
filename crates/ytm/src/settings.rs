@@ -24,6 +24,27 @@ impl Repeat {
     }
 }
 
+/// How big the sidebar's rows, covers and text are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum SidebarSize {
+    Kompakt,
+    #[default]
+    Normal,
+    Gross,
+}
+
+impl SidebarSize {
+    pub const ALL: [SidebarSize; 3] = [SidebarSize::Kompakt, SidebarSize::Normal, SidebarSize::Gross];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SidebarSize::Kompakt => "Kompakt",
+            SidebarSize::Normal => "Normal",
+            SidebarSize::Gross => "Groß",
+        }
+    }
+}
+
 /// Where the main window was, in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedWindow {
@@ -45,6 +66,47 @@ pub struct Settings {
     pub discord: bool,
     /// Look for new versions at start and every six hours.
     pub auto_update: bool,
+    /// Pick up the last queue and position at start.
+    pub resume_session: bool,
+    /// Show the song in the Windows media overlay and take the media keys.
+    pub system_media: bool,
+    /// Mod: remove ads from the player's data, skip the rest.
+    pub adblock: bool,
+    /// Mod: when the queue ends, keep playing similar songs.
+    pub autoplay: bool,
+    /// Mod: time-synced lyrics from LRCLIB, highlighted while the song plays.
+    pub synced_lyrics: bool,
+    /// Mod: previous, play/pause and next in the taskbar preview.
+    pub taskbar_buttons: bool,
+    /// Where downloads go; the Music folder when unset.
+    pub download_dir: Option<std::path::PathBuf>,
+    /// The sidebar shows icons only.
+    pub sidebar_collapsed: bool,
+    pub sidebar_size: SidebarSize,
+    /// The playing song's cover, blurred, behind see-through panels.
+    pub ambient: bool,
+    /// Index into palette::THEMES.
+    pub theme: usize,
+    /// Folders the user sorts playlists into. YouTube Music has none, so they live here.
+    pub folders: Vec<PlaylistFolder>,
+    /// A Windows notification when a new song starts while the app is in the background.
+    pub notifications: bool,
+    /// Volume on a cubic curve, finer at low levels (old "exponential volume" mod).
+    pub exponential_volume: bool,
+    pub always_on_top: bool,
+    pub start_with_windows: bool,
+    /// The page the app opens on: "home", "explore", "library" or "liked".
+    pub start_page: String,
+}
+
+/// A folder in the sidebar holding some of the user's playlists, by browse id.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaylistFolder {
+    pub id: u64,
+    pub name: String,
+    pub playlists: Vec<String>,
+    pub open: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +118,23 @@ impl Default for Settings {
             window: None,
             discord: false,
             auto_update: true,
+            resume_session: true,
+            system_media: true,
+            adblock: true,
+            autoplay: true,
+            synced_lyrics: true,
+            taskbar_buttons: true,
+            download_dir: None,
+            sidebar_collapsed: false,
+            sidebar_size: SidebarSize::default(),
+            ambient: true,
+            theme: 0,
+            folders: Vec::new(),
+            notifications: true,
+            exponential_volume: false,
+            always_on_top: false,
+            start_with_windows: false,
+            start_page: "home".into(),
         }
     }
 }

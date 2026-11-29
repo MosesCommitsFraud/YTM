@@ -28,6 +28,34 @@ The interface is native Rust. YouTube Music itself runs in one invisible WebView
 | [`settings.rs`](src/settings.rs) | Volume, shuffle, repeat (`%LOCALAPPDATA%\YTM\settings.json`) |
 | [`palette.rs`](src/palette.rs) | Colours and fonts |
 
+## Mods
+
+Ports of the old app's plugins, each with a switch in Settings → Mods.
+
+| Mod | How |
+| --- | --- |
+| Ad blocker | Removes the ad schedule (`adPlacements`, `adSlots`, `playerAds`) from the player's data before the page reads it; ads that still play run at 16x, muted, and get skipped. Takes effect after a restart. |
+| Autoplay | When the queue ends, the last song's radio is added and playback goes on. |
+| Synced lyrics | Time-stamped lines from [LRCLIB](https://lrclib.net), highlighted and scrolled along; click a line to jump there. Falls back to YouTube Music's plain lyrics. |
+| Taskbar controls | Previous, play/pause and next in the taskbar preview (Windows). |
+| Downloader | Hands the song to [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`winget install yt-dlp`, plus ffmpeg) and saves an MP3 with tags and cover to `Music\YTM`. |
+
+Signing in is optional: everything but the library, likes and history works without a Google account.
+
+The old age-restriction bypass is not ported: it circumvents YouTube's age check. Signed in
+with an adult account, those songs play normally.
+
+## Navigation
+
+| Keys | Effect |
+| --- | --- |
+| `Alt+←` / `Alt+→`, mouse side buttons | Back / forward |
+| `Ctrl+B` | Collapse or expand the sidebar |
+| `Ctrl+K` | Search |
+
+Playlist folders live only in this app (`settings.json`): YouTube Music has no folders, so
+they are not synced to the account. Drag a playlist onto a folder, or use its context menu.
+
 ## Run
 
 ```powershell

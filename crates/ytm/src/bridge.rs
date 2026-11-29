@@ -25,6 +25,24 @@ pub const LOGOUT_URL: &str = "https://accounts.google.com/Logout?continue=https%
 pub const LOGIN_URL: &str =
     "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
+/// Mod switches the page script reads when it loads.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PageConfig {
+    pub adblock: bool,
+    #[serde(rename = "exponentialVolume")]
+    pub exponential_volume: bool,
+}
+
+impl PageConfig {
+    fn from_settings() -> Self {
+        let settings = crate::settings::Settings::load();
+        Self {
+            adblock: settings.adblock,
+            exponential_volume: settings.exponential_volume,
+        }
+    }
+}
+
 /// Playback state as the page reports it.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +79,9 @@ enum PageMessage {
     Debug {
         info: Value,
     },
+    Notice {
+        text: String,
+    },
 }
 
 pub enum BridgeEvent {
@@ -70,6 +91,8 @@ pub enum BridgeEvent {
     ForeignPage { host: String },
     State(PlayerState),
     Ended,
+    /// A message the page showed, e.g. that the account plays on another device.
+    Notice(String),
 }
 
 /// How long an API call may take before it fails.
@@ -116,6 +139,10 @@ impl Bridge {
             .with_url(HOME_URL)
             .with_autoplay(true)
             .with_devtools(cfg!(debug_assertions))
+            .with_initialization_script(format!(
+                "window.__ytmConfig = {};",
+                serde_json::to_string(&PageConfig::from_settings()).unwrap_or_else(|_| "{}".into())
+            ))
             .with_initialization_script(BRIDGE_JS)
             .with_ipc_handler(move |request| {
                 let _ = tx.unbounded_send(request.into_body());
@@ -126,7 +153,9 @@ impl Bridge {
             use wry::WebViewBuilderExtWindows as _;
             // Hidden pages would otherwise get their timers throttled to once a minute.
             builder.with_additional_browser_args(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+                // HardwareMediaKeyHandling: the page must not show up in the Windows media
+                // overlay or take the media keys itself; the app does that and keeps the queue.
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,HardwareMediaKeyHandling \
                  --autoplay-policy=no-user-gesture-required \
                  --disable-background-timer-throttling \
                  --disable-renderer-backgrounding \
@@ -268,6 +297,18 @@ impl Bridge {
                 self.foreign = true;
                 cx.emit(BridgeEvent::ForeignPage { host });
             }
+            // An answer from the old page for a call already waiting to go to the new one.
+            PageMessage::Api { id, .. } if self.queued.iter().any(|(queued, _)| *queued == Some(id)) => {}
+            // "Failed to fetch" while the page navigates: send it once more to the next page.
+            PageMessage::Api { id, ok: false, status: 0, .. }
+                if self.pending.get(&id).is_some_and(|call| !call.resent) =>
+            {
+                if let Some(call) = self.pending.get_mut(&id) {
+                    call.resent = true;
+                    let script = call.script.clone();
+                    self.command(Some(id), script, cx);
+                }
+            }
             PageMessage::Api { id, ok, status, body } => {
                 let Some(PendingCall { sender, .. }) = self.pending.remove(&id) else { return };
                 let result = if ok {
@@ -281,6 +322,10 @@ impl Bridge {
             PageMessage::Ended => cx.emit(BridgeEvent::Ended),
             PageMessage::Navigating => self.page_changed(),
             PageMessage::Debug { info } => log::info!("page debug: {info}"),
+            PageMessage::Notice { text } => {
+                log::info!("page notice: {text}");
+                cx.emit(BridgeEvent::Notice(text));
+            }
         }
     }
 

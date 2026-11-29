@@ -4,12 +4,19 @@
 mod api;
 mod app;
 mod assets;
+mod backdrop;
 mod bridge;
 mod discord;
+mod download;
 mod instance;
+mod loader;
+mod lyrics;
 mod media;
 mod palette;
 mod settings;
+mod system;
+mod smooth_scroll;
+mod taskbar;
 mod updater;
 
 use std::sync::Arc;
@@ -78,6 +85,9 @@ fn main() {
         std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "true");
     }
 
+    // Before any window: notifications and the media overlay show the app as "YTM".
+    system::register_app_id();
+
     gpui_kit::application()
         .with_assets(assets::AppAssets)
         // GitHub's API refuses requests without a user agent.
@@ -92,9 +102,11 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(initial_bounds(cx)),
                 window_min_size: Some(size(px(960.), px(600.))),
+                // The app draws its own title bar (see `render_title_bar`).
                 titlebar: Some(TitlebarOptions {
                     title: Some("YTM".into()),
-                    ..Default::default()
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(16.), px(16.))),
                 }),
                 ..Default::default()
             };

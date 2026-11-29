@@ -28,13 +28,43 @@ gpui_kit::assets::icon_assets!(
         Radio,
         MicVocal,
         Clock,
+        Download,
+        X,
+        CircleArrowUp,
+        Link,
+        AudioLines,
+        Cable,
+        Puzzle,
+        Maximize2,
+        FolderPlus,
+        FolderInput,
+        CircleUserRound,
+        Pencil,
+        Trash,
+        Plus,
     ]
 );
+
+/// The player buttons, from Tabler Icons (MIT, see assets/icons/TABLER-LICENSE).
+const APP_ICONS: &[(&str, &[u8])] = &[
+    ("app/shuffle.svg", include_bytes!("../assets/icons/shuffle.svg")),
+    ("app/repeat.svg", include_bytes!("../assets/icons/repeat.svg")),
+    ("app/repeat-once.svg", include_bytes!("../assets/icons/repeat-once.svg")),
+    ("app/skip-back.svg", include_bytes!("../assets/icons/skip-back.svg")),
+    ("app/skip-forward.svg", include_bytes!("../assets/icons/skip-forward.svg")),
+    ("app/play.svg", include_bytes!("../assets/icons/play.svg")),
+    ("app/pause.svg", include_bytes!("../assets/icons/pause.svg")),
+    // The outside of a rounded corner, laid over card corners (see `card_corners` in app.rs).
+    ("app/corner.svg", include_bytes!("../assets/icons/corner.svg")),
+];
 
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = APP_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -44,6 +74,7 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
+        paths.extend(APP_ICONS.iter().filter(|(name, _)| name.starts_with(path)).map(|(name, _)| SharedString::from(*name)));
         paths.sort();
         paths.dedup();
         Ok(paths)
