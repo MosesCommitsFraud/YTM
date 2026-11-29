@@ -61,6 +61,11 @@ impl Progress {
 }
 
 pub fn current_version() -> Version {
+    // Debug builds can pretend to be older, to see how an update is offered.
+    #[cfg(debug_assertions)]
+    if let Some(version) = std::env::var("YTM_PRETEND_VERSION").ok().and_then(|v| Version::parse(&v).ok()) {
+        return version;
+    }
     Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is valid semver")
 }
 
@@ -126,14 +131,18 @@ pub fn changes(notes: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     for line in notes.lines().map(str::trim) {
         let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) else { continue };
+        // Written notes lead each point with its gist in bold: that is the point.
+        if let Some(gist) = item.strip_prefix("**").and_then(|rest| rest.split_once("**")).map(|(gist, _)| gist) {
+            push_point(&mut out, gist);
+            continue;
+        }
         // GitHub's generated notes end each line with "by @someone in <link>".
         let item = item.split(" by @").next().unwrap_or(item);
-        for part in item.split("; ") {
-            let part = part.trim().trim_end_matches('.');
-            let mut chars = part.chars();
-            if let Some(first) = chars.next() {
-                out.push(first.to_uppercase().chain(chars).collect());
-            }
+        let plain = item.replace("**", "").replace(['`', '*'], "");
+        // A longer point keeps its first sentence.
+        let first = plain.split(". ").next().unwrap_or(&plain);
+        for part in first.split("; ") {
+            push_point(&mut out, part);
         }
     }
     if out.is_empty() {
@@ -146,6 +155,15 @@ pub fn changes(notes: Option<&str>) -> Vec<String> {
     out
 }
 
+/// One change, without its full stop and with a capital first letter.
+fn push_point(out: &mut Vec<String>, text: &str) {
+    let text = text.trim().trim_end_matches(['.', ':']);
+    let mut chars = text.chars();
+    if let Some(first) = chars.next() {
+        out.push(first.to_uppercase().chain(chars).collect());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +173,12 @@ mod tests {
         let notes = "## Changes\n- add artist pages; fix the queue.\n* lyrics";
         assert_eq!(changes(Some(notes)), vec!["Add artist pages", "Fix the queue", "Lyrics"]);
         assert_eq!(changes(Some("# Title\nJust text")), vec!["Just text"]);
+    }
+
+    #[test]
+    fn written_notes_shrink_to_their_gist() {
+        let notes = "## New\n- **Related.** A new button opens it.\n- The `icons` were missing. They are back.";
+        assert_eq!(changes(Some(notes)), vec!["Related", "The icons were missing"]);
     }
 
     #[test]

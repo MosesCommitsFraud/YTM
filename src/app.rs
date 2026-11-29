@@ -3088,6 +3088,32 @@ impl YtmApp {
     }
 
     /// A quiet line in the sidebar while a new version is out; the details are in Settings.
+    /// Settings, at the part about versions and updates.
+    fn open_version_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_section = SettingsSection::Version;
+        self.navigate(Route::Settings, cx);
+        cx.notify();
+    }
+
+    /// A button beside the account in the title bar while an update waits.
+    fn render_update_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tip = match &self.update {
+            UpdateState::Available(release) => tr!("Version {} ist da", "Version {} is out", release.version),
+            UpdateState::Installing(release) => tr!("Version {} wird geladen …", "Downloading version {} …", release.version),
+            UpdateState::Ready(release) => tr!("Version {} · neu starten", "Version {} · restart", release.version),
+            UpdateState::Idle | UpdateState::Failed(_) => return None,
+        };
+        Some(
+            Button::new("title-update")
+                .ghost()
+                .small()
+                .icon(Icon::new(Lucide::CircleArrowUp).text_color(p::accent()))
+                .tooltip(tip)
+                .on_click(cx.listener(|this, _, _, cx| this.open_version_settings(cx)))
+                .into_any_element(),
+        )
+    }
+
     fn render_update_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (text, busy) = match &self.update {
             UpdateState::Idle => return None,
@@ -3119,7 +3145,7 @@ impl YtmApp {
                     Icon::new(Lucide::CircleArrowUp).size_3p5().text_color(p::accent()).into_any_element()
                 })
                 .child(div().flex_1().min_w_0().truncate().child(text))
-                .on_click(cx.listener(|this, _, _, cx| this.navigate(Route::Settings, cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.open_version_settings(cx)))
                 .into_any_element(),
         )
     }
@@ -4226,7 +4252,9 @@ impl YtmApp {
                             .occlude()
                             .flex()
                             .items_center()
+                            .gap_1()
                             .mr_2()
+                            .children(self.render_update_badge(cx))
                             .child(self.render_account_button(cx)),
                     )
                     .when(!macos, |d| {
@@ -4805,7 +4833,7 @@ impl YtmApp {
 
         let release_box = found.map(|release| {
             let points = updater::changes(release.notes.as_deref());
-            let shown = points.len().min(8);
+            let shown = points.len().min(6);
             let more = points.len() - shown;
             let page_url = release.page_url.clone();
             let action: AnyElement = match &self.update {
@@ -4878,12 +4906,13 @@ impl YtmApp {
             div()
                 .mx_5()
                 .mb_4()
-                .p_4()
+                .px_4()
+                .py_3()
                 .rounded_lg()
                 .bg(p::accent_soft())
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_2p5()
                 .child(
                     div()
                         .flex()
@@ -4894,19 +4923,22 @@ impl YtmApp {
                 )
                 .when(!points.is_empty(), |d| {
                     d.child(
+                        // One line per change, two columns: the list stays short however long the notes are.
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_x_4()
+                            .gap_y_1()
                             .children(points.into_iter().take(shown).map(|point| {
                                 div()
                                     .flex()
+                                    .items_center()
                                     .gap_2()
+                                    .min_w_0()
                                     .text_xs()
-                                    .line_height(rems(1.35))
                                     .text_color(p::text())
-                                    .child(div().flex_none().text_color(p::accent()).child("–"))
-                                    .child(div().flex_1().min_w_0().child(point))
+                                    .child(div().flex_none().size(px(4.)).rounded_full().bg(p::accent()))
+                                    .child(div().flex_1().min_w_0().truncate().child(point))
                             }))
                             .when(more > 0, |d| d.child(div().pl_4().text_xs().text_color(p::muted()).child(tr!("und {more} weitere", "and {more} more"))))
                     )
