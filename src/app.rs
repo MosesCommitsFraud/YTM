@@ -425,6 +425,8 @@ pub struct YtmApp {
     /// The last check asked for by hand failed with this.
     update_error: Option<String>,
     update_progress: Option<Arc<Progress>>,
+    /// The downloaded and verified update, while it waits for the restart.
+    update_payload: Option<updater::Downloaded>,
     _update_task: Task<()>,
     _save_window_task: Task<()>,
     discord: Option<Discord>,
@@ -629,6 +631,7 @@ impl YtmApp {
             update_checked_at: None,
             update_error: None,
             update_progress: None,
+            update_payload: None,
             _update_task: Task::ready(()),
             _save_window_task: Task::ready(()),
             discord: None,
@@ -2405,13 +2408,12 @@ impl YtmApp {
         if matches!(self.update, UpdateState::Installing(_) | UpdateState::Ready(_)) {
             return;
         }
-        let client = cx.http_client();
         self.update_checking = true;
         self.update_error = None;
         cx.notify();
         let mut show_errors = by_hand;
         self._update_task = cx.spawn(async move |this, cx| loop {
-            let result = updater::check(client.clone()).await;
+            let result = cx.background_executor().spawn(async { updater::check() }).await;
             let still_open = this
                 .update(cx, |this, cx| {
                     this.update_checking = false;
@@ -2461,8 +2463,10 @@ impl YtmApp {
         self.update = UpdateState::Installing(release.clone());
         let progress = Arc::new(Progress::default());
         self.update_progress = Some(progress.clone());
-        let client = cx.http_client();
-        let install = cx.background_executor().spawn(updater::install(client, release.clone(), progress));
+        let download = {
+            let release = release.clone();
+            cx.background_executor().spawn(async move { updater::download(release, progress) })
+        };
         // Redraws the progress bar while the download runs.
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(150)).await;
@@ -2478,11 +2482,12 @@ impl YtmApp {
         })
         .detach();
         cx.spawn(async move |this, cx| {
-            let result = install.await;
+            let result = download.await;
             this.update(cx, |this, cx| {
                 this.update = match result {
-                    Ok(()) => {
-                        log::info!("installed {}", release.version);
+                    Ok(downloaded) => {
+                        log::info!("downloaded and verified {}", release.version);
+                        this.update_payload = Some(downloaded);
                         UpdateState::Ready(release)
                     }
                     Err(err) => {
@@ -2498,8 +2503,13 @@ impl YtmApp {
         cx.notify();
     }
 
+    /// Installs the downloaded update and starts the new version. Everything worth keeping
+    /// is saved first: on Windows the installer ends this process on its own.
     fn restart_after_update(&mut self, cx: &mut Context<Self>) {
-        match updater::restart() {
+        let Some(downloaded) = self.update_payload.clone() else { return };
+        self.save_session();
+        self.settings.save();
+        match updater::install_and_restart(&downloaded) {
             Ok(()) => cx.quit(),
             Err(err) => self.show_notice(tr!("Neustart fehlgeschlagen: {err}", "Restart failed: {err}"), cx),
         }

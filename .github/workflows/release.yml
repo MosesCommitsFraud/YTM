@@ -1,48 +1,237 @@
-# Builds the native app and publishes it as a GitHub release.
-# Push a tag such as v2.0.0-alpha.2 (matching the version in Cargo.toml) to run it.
-# The in-app updater looks for the ytm-windows-x64.zip asset this uploads.
+# Builds YTM for Windows, macOS and Linux and attaches the installers, the signed update
+# bundles and latest.json to a DRAFT GitHub release. Nothing is published automatically:
+# only once the draft is published by hand does releases/latest/download/latest.json hand
+# the update to installed copies.
+#
+# Start by hand under Actions → Release → "Run workflow" with a version (e.g. 2.1.0): sets
+# the version, commits it to main, creates the tag and builds. Pushing a tag "v*" works too;
+# then the version in Cargo.toml is used.
+#
+# Release notes: .github/release-notes/vX.Y.Z.md if it exists, otherwise the commits since
+# the last release. Secret: YTM_UPDATE_KEY (the private signing key). See docs/releasing.md.
 name: Release
 
 on:
   push:
     tags:
-      - "v2*"
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New version without v, e.g. 2.1.0"
+        required: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  windows:
-    runs-on: windows-latest
+  # Sets, commits and tags the version (run by hand), writes the release notes and opens
+  # the draft release that the builds attach their files to.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Check that the tag matches the crate version
-        shell: pwsh
+      - name: Set, commit and tag the version
+        if: github.event_name == 'workflow_dispatch'
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            Write-Error "Tag ${{ github.ref_name }} does not match crate version $version"
+          version="${{ inputs.version }}"
+          version="${version#v}"
+          if git rev-parse "v$version" >/dev/null 2>&1; then
+            echo "::error::Tag v$version already exists"
             exit 1
-          }
+          fi
+          python3 .github/scripts/set_version.py "$version"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "Version $version"
+          git tag "v$version"
+          git push origin HEAD "v$version"
+
+      - name: Tag to build
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            v="${{ inputs.version }}"
+            v="${v#v}"
+          else
+            v="${GITHUB_REF_NAME#v}"
+          fi
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes
+        run: |
+          git fetch --tags --force
+          tag="${{ steps.tag.outputs.tag }}"
+          file=".github/release-notes/$tag.md"
+          if [ -f "$file" ]; then
+            cp "$file" notes.md
+          else
+            previous=$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)
+            range="${previous:+$previous..}$tag"
+            {
+              echo "## Changes"
+              git log "$range" --no-merges --pretty='- %s' | grep -v '^- Version ' | head -50
+              echo
+              echo "Installed copies update themselves once this release is published."
+            } > notes.md
+          fi
+          cat notes.md
+
+      - name: Open the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.tag.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --notes-file notes.md
+          else
+            gh release create "$tag" --draft --verify-tag --title "YTM $tag" --notes-file notes.md \
+              $([[ "$tag" == *-* ]] && echo --prerelease)
+          fi
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            formats: nsis
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+            formats: app,dmg
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            formats: app,dmg
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            formats: appimage
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev \
+            libzstd-dev libdbus-1-dev pkg-config file libfuse2
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --version 0.11.8 --locked
+
+      # Copying the key out of PowerShell often adds a BOM or a line break to the secret.
+      - name: Clean up the signing key
+        shell: bash
+        env:
+          RAW_KEY: ${{ secrets.YTM_UPDATE_KEY }}
+        run: |
+          key=$(printf '%s' "$RAW_KEY" | sed $'s/\xEF\xBB\xBF//g' | tr -d '\r\n\t ')
+          if [ -z "$key" ]; then
+            echo "::error::Secret YTM_UPDATE_KEY is missing"
+            exit 1
+          fi
+          echo "::add-mask::$key"
+          echo "CARGO_PACKAGER_SIGN_PRIVATE_KEY=$key" >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test --release -p ytm
+        if: runner.os == 'Windows'
+        run: cargo test --release --target ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release -p ytm
+        run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Package
-        shell: pwsh
-        run: Compress-Archive -Path target/release/ytm.exe -DestinationPath ytm-windows-x64.zip
+      - name: Package and sign
+        shell: bash
+        env:
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ""
+          # linuxdeploy and appimagetool are AppImages themselves; no FUSE on the runner.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "1"
+        run: cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
 
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
+      # Gives every file a name that says what it is for, attaches them to the draft and
+      # writes this platform's entry for latest.json.
+      - name: Upload to the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/collect_artifacts.py \
+            --dir "target/${{ matrix.target }}/release" \
+            --platform "${{ matrix.platform }}" \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --tag "${{ needs.prepare.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --out upload
+          ls -la upload
+          gh release upload "${{ needs.prepare.outputs.tag }}" upload/* --clobber
+
+      - uses: actions/upload-artifact@v4
         with:
-          files: ytm-windows-x64.zip
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          name: manifest-${{ matrix.platform }}
+          path: upload/*.platform.json
+          if-no-files-found: ignore
+
+  # Puts the platforms that built into latest.json and attaches it.
+  manifest:
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: manifest-*
+          path: parts
+          merge-multiple: true
+
+      - name: Write and attach latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ needs.prepare.outputs.tag }}"
+          gh release view "$tag" --json body --jq .body > notes.md
+          python3 .github/scripts/write_manifest.py \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --notes notes.md --parts parts --out latest.json
+          cat latest.json
+          gh release upload "$tag" latest.json --clobber

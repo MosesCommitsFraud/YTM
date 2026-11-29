@@ -3,6 +3,10 @@ name = "ytm"
 version = "2.0.0-alpha.1"
 edition = "2024"
 license = "MIT"
+description = "A YouTube Music desktop app with a native interface"
+authors = ["MosesCommitsFraud"]
+homepage = "https://github.com/MosesCommitsFraud/YTM"
+repository = "https://github.com/MosesCommitsFraud/YTM"
 
 [dependencies]
 gpui-kit = "0.11.0"
@@ -20,10 +24,10 @@ fastrand = "2"
 souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 raw-window-handle = "0.6"
 semver = "1"
+# Signed updates: checks latest.json, verifies the download, installs it per platform.
+cargo-packager-updater = "0.2.3"
 discord-rich-presence = "1.1"
 resvg = { version = "0.45", default-features = false }
-self-replace = "1.5"
-zip = { version = "9", default-features = false, features = ["deflate"] }
 # Blurs the cover behind the main content (gpui already builds this version).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
@@ -37,3 +41,21 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Thre
 # far too slow unoptimized, and the app's own code still compiles fast.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Installers and update bundles, made by cargo-packager in the release workflow
+# (see docs/releasing.md): NSIS on Windows, .app and .dmg on macOS, AppImage on Linux.
+[package.metadata.packager]
+product-name = "YTM"
+identifier = "com.mosescommitsfraud.ytm"
+publisher = "MosesCommitsFraud"
+category = "Music"
+license-file = "LICENSE"
+icons = ["resources/app-icon/32.png", "resources/app-icon/128.png", "resources/app-icon/256.png", "resources/app-icon.ico"]
+
+[package.metadata.packager.nsis]
+# Installs per user (no admin prompt), so updates install silently too.
+installer-icon = "resources/app-icon.ico"
+languages = ["English", "German"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"

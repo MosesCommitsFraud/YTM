@@ -1,29 +1,31 @@
-//! Updates from GitHub releases.
+//! Updates from GitHub releases, signed, for Windows, macOS and Linux.
 //!
-//! A release counts when it carries the `ytm-windows-x64.zip` asset that the
-//! release workflow builds; the old Electron releases do not, so they are ignored.
-//! Installing swaps the running executable in place; the new version runs after a restart.
+//! The release workflow attaches `latest.json` to every release: the version, the notes and
+//! one download per platform (`windows-x86_64`, `macos-aarch64`, `macos-x86_64`,
+//! `linux-x86_64`), each with a minisign signature. The app asks for it under
+//! `releases/latest/download/`, which only ever points at a published release, so a draft
+//! reaches nobody until it is published by hand.
+//!
+//! Downloads are checked against the public key in `resources/update-key.pub` and refused
+//! if they were not signed with the matching private key. Installing is done by
+//! [cargo-packager's updater](https://github.com/crabnebula-dev/cargo-packager) (a port of
+//! Tauri's): on Windows it runs the new NSIS installer, which closes the app and starts it
+//! again; on macOS it swaps the `.app` bundle; on Linux it replaces the AppImage.
 
-use std::{
-    io::Read as _,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
-use anyhow::{Context as _, Result, anyhow, bail};
-use futures::AsyncReadExt as _;
-use gpui_kit::http_client::{AsyncBody, HttpClient, HttpRequestExt as _, Method, RedirectPolicy, Request};
+use anyhow::{Context as _, Result};
+use cargo_packager_updater::{Config, Update, UpdaterBuilder, WindowsConfig, WindowsUpdateInstallMode, url::Url};
 use semver::Version;
-use serde::Deserialize;
 
-const RELEASES_URL: &str = "https://api.github.com/repos/MosesCommitsFraud/YTM/releases?per_page=30";
+const MANIFEST_URL: &str = "https://github.com/MosesCommitsFraud/YTM/releases/latest/download/latest.json";
 /// All versions, for the link in Settings.
 pub const RELEASES_PAGE: &str = "https://github.com/MosesCommitsFraud/YTM/releases";
-const ASSET_NAME: &str = "ytm-windows-x64.zip";
-const EXE_NAME: &str = "ytm.exe";
+/// The public half of the signing key; the private half is the `YTM_UPDATE_KEY` secret.
+const PUBLIC_KEY: &str = include_str!("../resources/update-key.pub");
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -33,7 +35,14 @@ pub struct Release {
     pub notes: Option<String>,
     /// When it came out, as `YYYY-MM-DD`.
     pub date: Option<String>,
-    asset_url: String,
+    update: Arc<Update>,
+}
+
+/// A downloaded, verified update, ready to install.
+#[derive(Clone)]
+pub struct Downloaded {
+    release: Release,
+    bytes: Arc<Vec<u8>>,
 }
 
 /// How far a download has come; `total` is 0 while the size is unknown.
@@ -51,122 +60,63 @@ impl Progress {
     }
 }
 
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    html_url: String,
-    draft: bool,
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    published_at: Option<String>,
-    assets: Vec<GitHubAsset>,
-}
-
-#[derive(Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
-}
-
 pub fn current_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is valid semver")
 }
 
-async fn fetch(client: &Arc<dyn HttpClient>, url: &str, accept: &str) -> Result<Vec<u8>> {
-    fetch_with_progress(client, url, accept, None).await
+/// The newest published release, if it is newer than this build. Blocks: call it off the
+/// main thread.
+pub fn check() -> Result<Option<Release>> {
+    let config = Config {
+        endpoints: vec![Url::parse(MANIFEST_URL)?],
+        pubkey: PUBLIC_KEY.trim().to_string(),
+        // A progress bar and no questions; the installer starts the app again when done.
+        windows: Some(WindowsConfig { installer_args: None, install_mode: Some(WindowsUpdateInstallMode::Passive) }),
+    };
+    let updater = UpdaterBuilder::new(current_version(), config)
+        .header("User-Agent", concat!("YTM/", env!("CARGO_PKG_VERSION")))?
+        .build()
+        .context("setting up the updater")?;
+    let Some(update) = updater.check().context("looking for a new version")? else { return Ok(None) };
+    let version = Version::parse(update.version.trim_start_matches('v')).context("the new version is not a version number")?;
+    Ok(Some(Release {
+        page_url: format!("{RELEASES_PAGE}/tag/v{version}"),
+        version,
+        notes: update.body.clone().filter(|b| !b.trim().is_empty()),
+        date: update.date.map(|d| format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())),
+        update: Arc::new(update),
+    }))
 }
 
-async fn fetch_with_progress(
-    client: &Arc<dyn HttpClient>,
-    url: &str,
-    accept: &str,
-    progress: Option<&Progress>,
-) -> Result<Vec<u8>> {
-    let request = Request::builder()
-        .method(Method::GET)
-        .uri(url)
-        .header("Accept", accept)
-        .follow_redirects(RedirectPolicy::FollowAll)
-        .body(AsyncBody::empty())?;
-    let mut response = client.send(request).await?;
-    let status = response.status();
-    let total = response
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    if let Some(progress) = progress {
-        progress.total.store(total, Ordering::Relaxed);
-    }
-    let mut body = Vec::with_capacity(total as usize);
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        let read = response.body_mut().read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..read]);
-        if let Some(progress) = progress {
-            progress.received.store(body.len() as u64, Ordering::Relaxed);
-        }
-    }
-    if !status.is_success() {
-        bail!("{url} answered {status}");
-    }
-    Ok(body)
+/// Downloads the release and checks its signature. Blocks: call it off the main thread.
+pub fn download(release: Release, progress: Arc<Progress>) -> Result<Downloaded> {
+    let bytes = release
+        .update
+        .download_extended(
+            |chunk, total| {
+                if let Some(total) = total {
+                    progress.total.store(total, Ordering::Relaxed);
+                }
+                progress.received.fetch_add(chunk as u64, Ordering::Relaxed);
+            },
+            || {},
+        )
+        .context("downloading or verifying the update")?;
+    Ok(Downloaded { release, bytes: Arc::new(bytes) })
 }
 
-/// The newest release that is newer than this build, if there is one.
-pub async fn check(client: Arc<dyn HttpClient>) -> Result<Option<Release>> {
-    let body = fetch(&client, RELEASES_URL, "application/vnd.github+json").await?;
-    Ok(newest_release(&body, &current_version())?)
-}
-
-fn newest_release(body: &[u8], current: &Version) -> Result<Option<Release>> {
-    let releases: Vec<GitHubRelease> = serde_json::from_slice(body).context("unexpected answer from GitHub")?;
-    Ok(releases
-        .into_iter()
-        .filter(|r| !r.draft)
-        .filter_map(|r| {
-            let version = Version::parse(r.tag_name.trim_start_matches('v')).ok()?;
-            let asset = r.assets.into_iter().find(|a| a.name == ASSET_NAME)?;
-            Some(Release {
-                version,
-                page_url: r.html_url,
-                notes: r.body.filter(|b| !b.trim().is_empty()),
-                date: r.published_at.map(|d| d.chars().take(10).collect()),
-                asset_url: asset.browser_download_url,
-            })
-        })
-        .filter(|r| r.version > *current)
-        .max_by(|a, b| a.version.cmp(&b.version)))
-}
-
-/// Downloads the release and replaces the running executable with it.
-pub async fn install(client: Arc<dyn HttpClient>, release: Release, progress: Arc<Progress>) -> Result<()> {
-    let archive = fetch_with_progress(&client, &release.asset_url, "application/octet-stream", Some(&progress)).await?;
-    let exe = extract_exe(&archive)?;
-    let staged = staging_path();
-    std::fs::write(&staged, exe).with_context(|| format!("writing {}", staged.display()))?;
-    self_replace::self_replace(&staged).context("replacing the running executable")?;
-    let _ = std::fs::remove_file(&staged);
+/// Installs the update and starts the new version; the caller quits right after. On
+/// Windows the installer takes over and this process ends here.
+pub fn install_and_restart(downloaded: &Downloaded) -> Result<()> {
+    downloaded
+        .release
+        .update
+        .install((*downloaded.bytes).clone())
+        .context("installing the update")?;
+    // An AppImage runs from a temporary mount of the old image; start the image itself.
+    let exe = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from).map_or_else(std::env::current_exe, Ok)?;
+    std::process::Command::new(exe).arg(crate::instance::AFTER_UPDATE_ARG).spawn()?;
     Ok(())
-}
-
-fn extract_exe(archive: &[u8]) -> Result<Vec<u8>> {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).context("the download is not a zip file")?;
-    let mut file = zip
-        .by_name(EXE_NAME)
-        .map_err(|_| anyhow!("{EXE_NAME} is missing from the download"))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn staging_path() -> PathBuf {
-    std::env::temp_dir().join(format!("ytm-update-{}.exe", std::process::id()))
 }
 
 /// The release notes as short points: list lines become one point each, and a line that
@@ -188,8 +138,7 @@ pub fn changes(notes: Option<&str>) -> Vec<String> {
     }
     if out.is_empty() {
         let text: Vec<&str> = notes.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
-        let text = text.join("
-").trim().to_string();
+        let text = text.join("\n").trim().to_string();
         if !text.is_empty() {
             out.push(text);
         }
@@ -197,45 +146,26 @@ pub fn changes(notes: Option<&str>) -> Vec<String> {
     out
 }
 
-/// Starts the (new) executable; the caller quits right after.
-pub fn restart() -> Result<()> {
-    let exe = std::env::current_exe()?;
-    std::process::Command::new(exe).arg(crate::instance::AFTER_UPDATE_ARG).spawn()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ANSWER: &str = r#"[
-        {"tag_name": "v1.2.1", "html_url": "https://example.invalid/1", "draft": false, "assets": [{"name": "YouTube-Music-Setup.exe", "browser_download_url": "x"}]},
-        {"tag_name": "v2.0.0-alpha.2", "html_url": "https://example.invalid/2", "draft": false, "assets": [{"name": "ytm-windows-x64.zip", "browser_download_url": "a2"}]},
-        {"tag_name": "v2.0.0-alpha.3", "html_url": "https://example.invalid/3", "draft": true, "assets": [{"name": "ytm-windows-x64.zip", "browser_download_url": "a3"}]},
-        {"tag_name": "v2.0.0-alpha.1", "html_url": "https://example.invalid/0", "draft": false, "assets": [{"name": "ytm-windows-x64.zip", "browser_download_url": "a1"}]}
-    ]"#;
-
-    #[test]
-    fn picks_newest_published_release_with_asset() {
-        let current = Version::parse("2.0.0-alpha.1").unwrap();
-        let release = newest_release(ANSWER.as_bytes(), &current).unwrap().unwrap();
-        assert_eq!(release.version, Version::parse("2.0.0-alpha.2").unwrap());
-        assert_eq!(release.asset_url, "a2");
-    }
-
     #[test]
     fn splits_notes_into_points() {
-        let notes = "## Changes
-- add artist pages; fix the queue.
-* lyrics";
+        let notes = "## Changes\n- add artist pages; fix the queue.\n* lyrics";
         assert_eq!(changes(Some(notes)), vec!["Add artist pages", "Fix the queue", "Lyrics"]);
-        assert_eq!(changes(Some("# Title
-Just text")), vec!["Just text"]);
+        assert_eq!(changes(Some("# Title\nJust text")), vec!["Just text"]);
     }
 
     #[test]
-    fn nothing_when_up_to_date() {
-        let current = Version::parse("2.0.0-alpha.2").unwrap();
-        assert!(newest_release(ANSWER.as_bytes(), &current).unwrap().is_none());
+    fn public_key_is_present() {
+        assert!(PUBLIC_KEY.trim().len() > 40);
+    }
+
+    #[test]
+    fn this_platform_has_an_update_target() {
+        let target = cargo_packager_updater::target().expect("a supported platform");
+        assert!(["windows-x86_64", "macos-aarch64", "macos-x86_64", "linux-x86_64"].contains(&target.as_str()));
     }
 }
+
