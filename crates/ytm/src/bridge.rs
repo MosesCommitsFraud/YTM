@@ -31,6 +31,8 @@ pub struct PageConfig {
     pub adblock: bool,
     #[serde(rename = "exponentialVolume")]
     pub exponential_volume: bool,
+    /// The language YouTube Music answers in ("de", "en").
+    pub language: &'static str,
 }
 
 impl PageConfig {
@@ -39,6 +41,7 @@ impl PageConfig {
         Self {
             adblock: settings.adblock,
             exponential_volume: settings.exponential_volume,
+            language: settings.language.code(),
         }
     }
 }
@@ -213,7 +216,7 @@ impl Bridge {
             .collect();
         for id in &expired {
             if let Some(call) = self.pending.remove(id) {
-                let _ = call.sender.send(Err(anyhow!("YouTube Music hat nicht geantwortet")));
+                let _ = call.sender.send(Err(anyhow!(crate::i18n::t("YouTube Music hat nicht geantwortet"))));
             }
         }
         if self.foreign {

@@ -7,6 +7,7 @@ mod assets;
 mod backdrop;
 mod bridge;
 mod discord;
+mod i18n;
 mod download;
 mod instance;
 mod loader;

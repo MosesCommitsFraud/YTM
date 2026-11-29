@@ -18,7 +18,6 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
     scroll::{ScrollableElement as _, Scrollbar},
-    switch::Switch,
 };
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -31,8 +30,10 @@ use crate::backdrop;
 use crate::media::{MediaCommand, SystemMedia};
 use crate::palette as p;
 use crate::discord::{Discord, Presence};
+use crate::i18n::{self, Language};
+use crate::tr;
 use crate::download::{self, Downloader};
-use crate::loader::logo_loader;
+use crate::loader::{logo_loader, logo_loader_in};
 use crate::lyrics::{self, SyncedLine};
 use crate::smooth_scroll::smooth_scroll;
 use crate::taskbar::{Taskbar, TaskbarEvent};
@@ -56,13 +57,13 @@ impl Route {
     /// What the page is called, for the way back to it.
     fn label(&self) -> String {
         match self {
-            Route::Home => "Start".into(),
-            Route::Explore => "Entdecken".into(),
-            Route::Search(query) => format!("„{query}“"),
-            Route::Library => "Bibliothek".into(),
+            Route::Home => i18n::t("Start").into(),
+            Route::Explore => i18n::t("Entdecken").into(),
+            Route::Search(query) => tr!("„{query}“", "“{query}”"),
+            Route::Library => i18n::t("Bibliothek").into(),
             Route::Collection(collection) => collection.title.clone(),
             Route::Shelf(shelf) => shelf.title.clone(),
-            Route::Settings => "Einstellungen".into(),
+            Route::Settings => i18n::t("Einstellungen").into(),
         }
     }
 }
@@ -179,7 +180,7 @@ type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) ->
 fn liked_songs() -> Collection {
     Collection {
         browse_id: api::LIKED_SONGS_ID.into(),
-        title: "Lieblingssongs".into(),
+        title: i18n::t("Lieblingssongs").into(),
         subtitle: String::new(),
         thumbnail: None,
         kind: CollectionKind::Playlist,
@@ -189,8 +190,8 @@ fn liked_songs() -> Collection {
 fn history() -> Collection {
     Collection {
         browse_id: api::HISTORY_ID.into(),
-        title: "Verlauf".into(),
-        subtitle: "Zuletzt gehört".into(),
+        title: i18n::t("Verlauf").into(),
+        subtitle: i18n::t("Zuletzt gehört").into(),
         thumbnail: None,
         kind: CollectionKind::Other,
     }
@@ -241,11 +242,11 @@ impl SettingsSection {
 
     fn title(self) -> &'static str {
         match self {
-            SettingsSection::General => "Allgemein",
-            SettingsSection::Look => "Darstellung",
-            SettingsSection::Integrations => "Integrationen",
-            SettingsSection::Mods => "Mods & Downloads",
-            SettingsSection::Version => "Version",
+            SettingsSection::General => i18n::t("Allgemein"),
+            SettingsSection::Look => i18n::t("Darstellung"),
+            SettingsSection::Integrations => i18n::t("Integrationen"),
+            SettingsSection::Mods => i18n::t("Mods & Downloads"),
+            SettingsSection::Version => i18n::t("Version"),
         }
     }
 
@@ -287,10 +288,10 @@ impl TileKind {
 
     fn label(self) -> &'static str {
         match self {
-            TileKind::Song => "Song",
-            TileKind::Album => "Album",
-            TileKind::Playlist => "Playlist",
-            TileKind::Artist => "Künstler",
+            TileKind::Song => i18n::t("Song"),
+            TileKind::Album => i18n::t("Album"),
+            TileKind::Playlist => i18n::t("Playlist"),
+            TileKind::Artist => i18n::t("Künstler"),
         }
     }
 }
@@ -357,6 +358,17 @@ pub struct YtmApp {
     /// The width of the content card at the last frame.
     content_width: Rc<Cell<f32>>,
     queue_scroll: UniformListScrollHandle,
+    /// The sidebar's playlists, for the fades at its edges.
+    sidebar_scroll: ScrollHandle,
+    /// Fades that have shown once, so they can fade out again.
+    fades_shown: RefCell<std::collections::HashSet<String>>,
+    /// A song radio was started and its list has not arrived yet.
+    radio_pending: bool,
+    /// The "add to playlist" dialog is open for this song.
+    playlist_picker: Option<Track>,
+    /// The dialog's filter field, and its list.
+    picker_input: Entity<InputState>,
+    picker_scroll: ScrollHandle,
     /// The part of Settings that is open.
     settings_section: SettingsSection,
     /// The blurred cover behind the main content, and the song it belongs to.
@@ -374,6 +386,11 @@ pub struct YtmApp {
     /// Where the song is being dragged to, 0..1, while the mouse holds the progress bar.
     seeking: Option<f32>,
     drag: Option<BarDrag>,
+    /// The bar under the mouse, which swells and shows its knob.
+    bar_hover: Option<BarDrag>,
+    /// A bar has been hovered once, so a bar that is let go shrinks back with an animation
+    /// (at start the bars are drawn at rest right away).
+    bar_animate: bool,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The volume before muting with the speaker button.
@@ -442,10 +459,13 @@ pub struct YtmApp {
 
 impl YtmApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // First, so every text from here on is in the chosen language.
+        i18n::set_language(Settings::load().language);
         let bridge = cx.new(|cx| Bridge::new(window, cx));
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Songs, Alben, Künstler suchen"));
-        let new_playlist_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name der Playlist"));
-        let folder_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name des Ordners"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Songs, Alben, Künstler suchen")));
+        let new_playlist_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Name der Playlist")));
+        let folder_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Name des Ordners")));
+        let picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Playlist suchen oder neu benennen")));
         let settings = Settings::load();
         let initial_volume = settings.volume.min(100);
         let focus_handle = cx.focus_handle();
@@ -461,6 +481,27 @@ impl YtmApp {
             cx.subscribe_in(&bridge, window, Self::on_bridge_event),
             cx.observe_window_bounds(window, |this, window, cx| this.remember_window(window, cx)),
             cx.subscribe_in(&search_input, window, Self::on_search_input),
+            cx.subscribe_in(&picker_input, window, |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.picker_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+                // Enter takes the only playlist left, or makes a new one with the name typed.
+                InputEvent::PressEnter { .. } => {
+                    let query = input.read(cx).value().trim().to_string();
+                    let Some(track) = this.playlist_picker.clone() else { return };
+                    let matches = this.picker_playlists(&query);
+                    if matches.len() == 1 {
+                        this.add_to_playlist(matches[0].clone(), track, cx);
+                        this.close_playlist_picker(window, cx);
+                    } else if matches.is_empty() && !query.is_empty() {
+                        this.creating_playlist = Some(Some(track));
+                        this.create_playlist(query, cx);
+                        this.close_playlist_picker(window, cx);
+                    }
+                }
+                _ => {}
+            }),
             cx.subscribe_in(&folder_input, window, |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
                     let name = input.read(cx).value().trim().to_string();
@@ -562,6 +603,12 @@ impl YtmApp {
             fullscreen: false,
             content_width: Rc::new(Cell::new(900.)),
             queue_scroll: UniformListScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            fades_shown: RefCell::new(Default::default()),
+            radio_pending: false,
+            playlist_picker: None,
+            picker_input,
+            picker_scroll: ScrollHandle::new(),
             settings_section: SettingsSection::General,
             backdrop: None,
             backdrop_for: None,
@@ -604,6 +651,8 @@ impl YtmApp {
             like: None,
             seeking: None,
             drag: None,
+            bar_hover: None,
+            bar_animate: false,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
             unmuted_volume: None,
@@ -621,7 +670,6 @@ impl YtmApp {
         p::set_theme(this.settings.theme);
         register_fonts(cx);
         apply_accent(cx);
-        p::set_glass(this.settings.ambient);
         if this.settings.resume_session {
             this.restore_session(session);
         }
@@ -684,7 +732,7 @@ impl YtmApp {
 
     fn render_system_card(&self, window_on_top: bool, cx: &mut Context<Self>) -> AnyElement {
         let pages: [(&'static str, &'static str); 4] =
-            [("home", "Start"), ("explore", "Entdecken"), ("library", "Bibliothek"), ("liked", "Lieblingssongs")];
+            [("home", i18n::t("Start")), ("explore", i18n::t("Entdecken")), ("library", i18n::t("Bibliothek")), ("liked", i18n::t("Lieblingssongs"))];
         let page_buttons = div()
             .flex()
             .gap_1()
@@ -701,13 +749,13 @@ impl YtmApp {
             }))
             .into_any_element();
         settings_card(
-            "Fenster & System",
+            i18n::t("Fenster & System"),
             vec![
-                settings_row("Startseite", "Mit welcher Seite die App öffnet.", page_buttons),
+                settings_row(i18n::t("Startseite"), i18n::t("Mit welcher Seite die App öffnet."), page_buttons),
                 settings_row(
-                    "Benachrichtigungen",
-                    "Zeigt den neuen Song, wenn die App im Hintergrund ist.",
-                    Switch::new("system-notifications")
+                    i18n::t("Benachrichtigungen"),
+                    i18n::t("Zeigt den neuen Song, wenn die App im Hintergrund ist."),
+                    AppSwitch::new("system-notifications")
                         .checked(self.settings.notifications)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.settings.notifications = *checked;
@@ -717,9 +765,9 @@ impl YtmApp {
                         .into_any_element(),
                 ),
                 settings_row(
-                    "Exponentielle Lautstärke",
-                    "Feinere Abstufung bei leiser Musik. Wirkt nach einem Neustart.",
-                    Switch::new("system-exp-volume")
+                    i18n::t("Lautstärke nach Gehör"),
+                    i18n::t("Der Regler folgt dem Gehör, statt die Stärke des Signals linear zu stellen: jeder Schritt klingt gleich groß. Wirkt nach einem Neustart."),
+                    AppSwitch::new("system-exp-volume")
                         .checked(self.settings.exponential_volume)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.settings.exponential_volume = *checked;
@@ -729,17 +777,17 @@ impl YtmApp {
                         .into_any_element(),
                 ),
                 settings_row(
-                    "Immer im Vordergrund",
-                    "Das Fenster bleibt über anderen Fenstern.",
-                    Switch::new("system-on-top")
+                    i18n::t("Immer im Vordergrund"),
+                    i18n::t("Das Fenster bleibt über anderen Fenstern."),
+                    AppSwitch::new("system-on-top")
                         .checked(window_on_top)
                         .on_click(cx.listener(|this, checked: &bool, window, cx| this.set_always_on_top(*checked, window, cx)))
                         .into_any_element(),
                 ),
                 settings_row(
-                    "Mit Windows starten",
-                    "Öffnet YTM bei der Anmeldung an Windows.",
-                    Switch::new("system-autostart")
+                    i18n::t("Mit Windows starten"),
+                    i18n::t("Öffnet YTM bei der Anmeldung an Windows."),
+                    AppSwitch::new("system-autostart")
                         .checked(self.settings.start_with_windows)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_start_with_windows(*checked, cx)))
                         .into_any_element(),
@@ -843,15 +891,15 @@ impl YtmApp {
 
     fn download(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
         if download::find_ytdlp().is_none() {
-            self.show_notice("Für Downloads bitte yt-dlp installieren: winget install yt-dlp", cx);
+            self.show_notice(i18n::t("Für Downloads bitte yt-dlp installieren: winget install yt-dlp"), cx);
             return;
         }
         let dir = self.download_dir();
         let added = tracks.into_iter().filter(|track| self.downloads.add(track.clone(), dir.clone())).count();
         match added {
-            0 => self.show_notice("Schon in den Downloads", cx),
-            1 => self.show_notice("Download gestartet", cx),
-            n => self.show_notice(format!("{n} Songs werden heruntergeladen"), cx),
+            0 => self.show_notice(i18n::t("Schon in den Downloads"), cx),
+            1 => self.show_notice(i18n::t("Download gestartet"), cx),
+            n => self.show_notice(tr!("{n} Songs werden heruntergeladen", "Downloading {n} songs"), cx),
         }
         self.watch_downloads(cx);
     }
@@ -870,8 +918,8 @@ impl YtmApp {
                         }
                         let title = this.downloads.jobs[ix].track.title.clone();
                         match status {
-                            download::Status::Done(_) => this.show_notice(format!("Gespeichert: {title}"), cx),
-                            download::Status::Failed(err) => this.show_notice(format!("Download fehlgeschlagen: {err}"), cx),
+                            download::Status::Done(_) => this.show_notice(tr!("Gespeichert: {title}", "Saved: {title}"), cx),
+                            download::Status::Failed(err) => this.show_notice(tr!("Download fehlgeschlagen: {err}", "Download failed: {err}"), cx),
                             _ => {}
                         }
                     }
@@ -993,7 +1041,7 @@ impl YtmApp {
         self.library = Load::Idle;
         self.account = None;
         self.bridge.update(cx, |b, cx| b.load(bridge::LOGOUT_URL, cx));
-        self.show_notice("Abmelden …", cx);
+        self.show_notice(i18n::t("Abmelden …"), cx);
     }
 
     /// Discord hears about a new song, pause/resume, and seeks; not every tick.
@@ -1795,6 +1843,7 @@ impl YtmApp {
         self.queue = Rc::new(vec![track]);
         self.queue_index = Some(0);
         self.queue_source = QueueSource::Radio;
+        self.radio_pending = true;
         self.unshuffled = None;
         self.play_current(cx);
     }
@@ -1877,6 +1926,13 @@ impl YtmApp {
         let keystroke = &event.keystroke;
         let typing = self.search_input.read(cx).focus_handle(cx).is_focused(window);
         let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
+        if self.playlist_picker.is_some() {
+            if keystroke.key == "escape" {
+                self.close_playlist_picker(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         match keystroke.key.as_str() {
             "space" if !typing && !keystroke.modifiers.modified() => self.toggle(cx),
             "right" if ctrl && !typing => self.next(cx),
@@ -1947,11 +2003,15 @@ impl YtmApp {
                 );
                 this.like = next.like_status;
                 this.load_lyrics(track.video_id.clone(), next.lyrics_browse_id.clone(), cx);
-                if this.queue_source == QueueSource::Radio && this.queue.len() <= 1 {
-                    let mut queue = vec![track.clone()];
-                    queue.extend(next.tracks.into_iter().filter(|t| t.video_id != track.video_id));
+                let fills_radio = this.queue_source == QueueSource::Radio
+                    && this.radio_pending
+                    && this.current().is_some_and(|t| t.video_id == track.video_id);
+                if fills_radio {
+                    this.radio_pending = false;
+                    let mut queue = (*this.queue).clone();
+                    let known: std::collections::HashSet<String> = queue.iter().map(|t| t.video_id.clone()).collect();
+                    queue.extend(next.tracks.into_iter().filter(|t| !known.contains(&t.video_id)));
                     this.queue = Rc::new(queue);
-                    this.queue_index = Some(0);
                 }
                 cx.notify();
             })
@@ -2085,12 +2145,238 @@ impl YtmApp {
 
     fn start_new_playlist(&mut self, track: Option<Track>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.signed_in {
-            self.show_notice("Zum Anlegen von Playlists bitte anmelden", cx);
+            self.show_notice(i18n::t("Zum Anlegen von Playlists bitte anmelden"), cx);
             return;
         }
         self.creating_playlist = Some(track);
         self.new_playlist_input.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
+    }
+
+    fn open_playlist_picker(&mut self, track: Track, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.signed_in {
+            self.show_notice(i18n::t("Zum Bearbeiten von Playlists bitte anmelden"), cx);
+            return;
+        }
+        if !matches!(self.library, Load::Ready(_) | Load::Loading) {
+            self.load_library(cx);
+        }
+        self.playlist_picker = Some(track);
+        self.picker_scroll.set_offset(point(px(0.), px(0.)));
+        self.picker_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_playlist_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playlist_picker = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// The playlists a song can go into, whose name contains `query`.
+    fn picker_playlists(&self, query: &str) -> Vec<Collection> {
+        let Load::Ready(list) = &self.library else { return Vec::new() };
+        let query = query.to_lowercase();
+        list.iter()
+            // Liked songs and episodes take songs by rating, not by adding.
+            .filter(|c| c.playlist_id().is_some_and(|id| id != "LM" && id != "SE"))
+            .filter(|c| query.is_empty() || c.title.to_lowercase().contains(&query))
+            .cloned()
+            .collect()
+    }
+
+    /// The "add to playlist" dialog: the song on top, a field that filters the playlists or
+    /// names a new one, and the playlists in a list of their own that scrolls.
+    fn render_playlist_picker(&self, track: &Track, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.picker_input.read(cx).value().trim().to_string();
+        let playlists = self.picker_playlists(&query);
+        let loading = matches!(self.library, Load::Loading | Load::Idle);
+
+        let row = |id: ElementId| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .h(px(52.))
+                .px_2()
+                .rounded_lg()
+                .cursor_pointer()
+                .hover(|d| d.bg(p::hover()))
+        };
+        let new_track = track.clone();
+        let new_name = query.clone();
+        let new_row = row("picker-new".into())
+            .child(
+                div()
+                    .size(px(38.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(p::border_strong())
+                    .child(Icon::new(Lucide::Plus).size_4().text_color(p::muted())),
+            )
+            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p::text()).child(if query.is_empty() {
+                i18n::t("Neue Playlist").to_string()
+            } else {
+                tr!("Neue Playlist „{query}“", "New playlist “{query}”")
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if new_name.is_empty() {
+                    // No name yet: the field is where it goes.
+                    this.picker_input.update(cx, |state, cx| state.focus(window, cx));
+                    this.show_notice(i18n::t("Gib oben einen Namen ein und drück Enter"), cx);
+                } else {
+                    this.creating_playlist = Some(Some(new_track.clone()));
+                    this.create_playlist(new_name.clone(), cx);
+                    this.close_playlist_picker(window, cx);
+                }
+            }));
+
+        let rows = playlists.iter().enumerate().map(|(ix, playlist)| {
+            let target = playlist.clone();
+            let song = track.clone();
+            row(ElementId::NamedInteger("picker-playlist".into(), ix as u64))
+                .child(cover(playlist.thumbnail.clone(), 38., false))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().truncate().text_color(p::text()).child(playlist.title.clone()))
+                        .when(!playlist.subtitle.is_empty(), |d| {
+                            d.child(div().text_xs().truncate().text_color(p::muted()).child(playlist.subtitle.clone()))
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.add_to_playlist(target.clone(), song.clone(), cx);
+                    this.close_playlist_picker(window, cx);
+                }))
+        });
+
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("picker-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.picker_scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_px()
+                            .px_2()
+                            .pb_2()
+                            .child(new_row)
+                            .children(rows)
+                            .when(loading, |d| d.child(div().px_2().py_3().child(logo_loader("picker-loader", px(18.)))))
+                            .when(!loading && playlists.is_empty() && !query.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_2()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(p::faint())
+                                        .child(i18n::t("Keine Playlist mit diesem Namen. Enter legt sie neu an.")),
+                                )
+                            }),
+                    ),
+            )
+            .child(Scrollbar::vertical(&self.picker_scroll))
+            .children(self.scroll_fades("picker", p::raised(), scroll_edges(&self.picker_scroll)));
+
+        let dialog = div()
+            .id("playlist-picker")
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(440.))
+            .h(px(540.))
+            .max_h(relative(0.8))
+            .rounded_xl()
+            .bg(p::raised())
+            .border_1()
+            .border_color(p::border_strong())
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .pl_4()
+                    .pr_2()
+                    .pt_4()
+                    .pb_3()
+                    .child(cover(track.thumbnail.clone(), 40., false))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p::text()).child(i18n::t("Zu Playlist hinzufügen")))
+                            .child(div().text_xs().truncate().text_color(p::muted()).child(format!("{} · {}", track.title, track.artists))),
+                    )
+                    .child(
+                        Button::new("picker-close")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .tooltip(i18n::t("Schließen (Esc)"))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_playlist_picker(window, cx))),
+                    ),
+            )
+            .child(
+                div().flex_none().px_4().pb_3().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(36.))
+                        .pl_3()
+                        .pr_1p5()
+                        .rounded_lg()
+                        .bg(p::frame())
+                        .border_1()
+                        .border_color(p::border())
+                        .child(Icon::new(IconName::Search).size_4().text_color(p::faint()))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.picker_input).appearance(false).cleanable(true))),
+                ),
+            )
+            .child(list);
+
+        div()
+            .id("playlist-picker-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if p::is_light() { rgba(0x2a221a40) } else { rgba(0x0000008c) })
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_playlist_picker(window, cx)))
+            .child(dialog)
+            .with_animation("playlist-picker-in", Animation::new(Duration::from_millis(140)), |d, t| d.opacity(t))
+            .into_any_element()
     }
 
     fn create_playlist(&mut self, title: String, cx: &mut Context<Self>) {
@@ -2101,11 +2387,11 @@ impl YtmApp {
             this.update(cx, |this, cx| {
                 match result.map(|value| api::parse_created_playlist(&value)) {
                     Ok(Some(_)) => {
-                        this.show_notice(format!("Playlist „{title}“ angelegt"), cx);
+                        this.show_notice(tr!("Playlist „{title}“ angelegt", "Created playlist “{title}”"), cx);
                         this.load_library(cx);
                     }
-                    Ok(None) => this.show_notice("YouTube Music hat keine Playlist angelegt", cx),
-                    Err(err) => this.show_notice(format!("Anlegen fehlgeschlagen: {err}"), cx),
+                    Ok(None) => this.show_notice(i18n::t("YouTube Music hat keine Playlist angelegt"), cx),
+                    Err(err) => this.show_notice(tr!("Anlegen fehlgeschlagen: {err}", "Could not create it: {err}"), cx),
                 }
             })
             .ok();
@@ -2215,7 +2501,7 @@ impl YtmApp {
     fn restart_after_update(&mut self, cx: &mut Context<Self>) {
         match updater::restart() {
             Ok(()) => cx.quit(),
-            Err(err) => self.show_notice(format!("Neustart fehlgeschlagen: {err}"), cx),
+            Err(err) => self.show_notice(tr!("Neustart fehlgeschlagen: {err}", "Restart failed: {err}"), cx),
         }
     }
 
@@ -2223,10 +2509,10 @@ impl YtmApp {
     fn render_update_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (text, busy) = match &self.update {
             UpdateState::Idle => return None,
-            UpdateState::Available(release) => (format!("Version {} ist da", release.version), false),
-            UpdateState::Installing(release) => (format!("Version {} wird geladen …", release.version), true),
-            UpdateState::Ready(release) => (format!("Version {} · neu starten", release.version), false),
-            UpdateState::Failed(_) => ("Update fehlgeschlagen".into(), false),
+            UpdateState::Available(release) => (tr!("Version {} ist da", "Version {} is out", release.version), false),
+            UpdateState::Installing(release) => (tr!("Version {} wird geladen …", "Downloading version {} …", release.version), true),
+            UpdateState::Ready(release) => (tr!("Version {} · neu starten", "Version {} · restart", release.version), false),
+            UpdateState::Failed(_) => (i18n::t("Update fehlgeschlagen").into(), false),
         };
         Some(
             div()
@@ -2323,7 +2609,9 @@ impl YtmApp {
         cx.notify();
     }
 
-    /// A thin bar that grows and shows its knob under the mouse; click or drag to set it.
+    /// A slim bar, filled in the text color at rest so it stays calm. Under the mouse (and
+    /// while dragging) it swells a little, the fill takes the accent and a round knob grows
+    /// out of its end, all in one short ease. Click or drag anywhere on it to set it.
     fn render_bar(
         &self,
         id: &'static str,
@@ -2333,22 +2621,65 @@ impl YtmApp {
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let active = self.drag == Some(drag);
+        const HEIGHT: f32 = 20.;
+        const REST: f32 = 4.;
+        const LIFT: f32 = 6.;
+        const KNOB: f32 = 12.;
+        let lifted = enabled && (self.drag == Some(drag) || self.bar_hover == Some(drag));
         let fraction = fraction.clamp(0., 1.);
-        let fill = if active {
-            p::accent()
-        } else if enabled {
-            p::text()
-        } else {
+        let fill = if !enabled {
             p::faint()
+        } else if lifted {
+            p::accent()
+        } else {
+            p::text()
         };
+        let knob_color = if p::is_light() { rgb(0xffffff) } else { p::text() };
+
+        // `k` runs from 0 (at rest) to 1 (lifted).
+        let track = move |k: f32| {
+            div()
+                .w_full()
+                .h(px(REST + (LIFT - REST) * k))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(p::track())
+                .child(div().h_full().w(relative(fraction)).rounded_full().bg(fill))
+        };
+        let knob = move |k: f32| {
+            let size = KNOB * k;
+            div()
+                .absolute()
+                .top(px((HEIGHT - size) / 2.))
+                .left(relative(fraction))
+                .ml(px(-size / 2.))
+                .size(px(size))
+                .rounded_full()
+                .bg(knob_color)
+                .when(p::is_light(), |d| d.border_1().border_color(p::border_strong()))
+                .shadow_md()
+        };
+        let animated = lifted || self.bar_animate;
+        let ease = |key: &str| {
+            (
+                ElementId::Name(format!("{id}-{key}-{lifted}").into()),
+                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+            )
+        };
+        let level = move |t: f32| if lifted { t } else { 1. - t };
+        let track = if animated {
+            let (key, animation) = ease("track");
+            div().w_full().with_animation(key, animation, move |d, t| d.child(track(level(t)))).into_any_element()
+        } else {
+            track(0.).into_any_element()
+        };
+
         div()
             .id(id)
-            .group(id)
             .relative()
             .flex()
             .items_center()
-            .h(px(16.))
+            .h(px(HEIGHT))
             .w_full()
             .when(enabled, |d| d.cursor_pointer())
             .child(
@@ -2358,40 +2689,22 @@ impl YtmApp {
                     .left_0()
                     .size_full(),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(3.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(p::track())
-                    .when(enabled, |d| d.group_hover(id, |d| d.h(px(5.))))
-                    .when(active, |d| d.h(px(5.)))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(fraction))
-                            .rounded_full()
-                            .bg(fill)
-                            .when(enabled, |d| d.group_hover(id, |d| d.bg(p::accent()))),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.))
-                    .left(relative(fraction))
-                    .ml(px(-6.))
-                    .size(px(12.))
-                    .rounded_full()
-                    .bg(p::text())
-                    .shadow_sm()
-                    .invisible()
-                    .when(enabled, |d| d.group_hover(id, |d| d.visible()))
-                    .when(active, |d| d.visible()),
-            )
+            .child(div().flex().items_center().w_full().h(px(LIFT)).child(track))
+            .when(enabled && animated, |d| {
+                let (key, animation) = ease("knob");
+                d.child(div().absolute().top_0().left_0().size_full().with_animation(key, animation, move |d, t| d.child(knob(level(t)))))
+            })
             .when(enabled, |d| {
-                d.on_mouse_down(
+                d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.bar_hover = Some(drag);
+                        this.bar_animate = true;
+                    } else if this.bar_hover == Some(drag) {
+                        this.bar_hover = None;
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
@@ -2499,10 +2812,21 @@ impl YtmApp {
         cx.notify();
     }
 
-    fn add_to_queue(&mut self, track: Track, cx: &mut Context<Self>) {
+    /// Puts a song in the queue: right after the current one (`next`) or at the end. With
+    /// shuffle on, the original order gets it too, so it survives turning shuffle off.
+    fn add_to_queue(&mut self, track: Track, next: bool, cx: &mut Context<Self>) {
         let mut queue = (*self.queue).clone();
-        let at = self.queue_index.map_or(queue.len(), |i| i + 1);
-        queue.insert(at.min(queue.len()), track);
+        let at = if next { self.queue_index.map_or(queue.len(), |i| i + 1) } else { queue.len() };
+        queue.insert(at.min(queue.len()), track.clone());
+        if let Some(original) = self.unshuffled.take() {
+            let mut original = (*original).clone();
+            let current = self.current().map(|t| t.video_id.clone());
+            let after = current
+                .and_then(|id| original.iter().position(|t| t.video_id == id))
+                .map_or(original.len(), |i| i + 1);
+            original.insert(if next { after } else { original.len() }, track);
+            self.unshuffled = Some(Rc::new(original));
+        }
         let was_empty = self.queue_index.is_none();
         self.queue = Rc::new(queue);
         if was_empty {
@@ -2510,7 +2834,8 @@ impl YtmApp {
             self.queue_source = QueueSource::List { playlist_id: None };
             self.play_current(cx);
         }
-        self.show_notice("Als Nächstes eingereiht", cx);
+        self.show_notice(if next { i18n::t("Als Nächstes eingereiht") } else { i18n::t("Zur Warteschlange hinzugefügt") }, cx);
+        cx.notify();
     }
 
     fn toggle_like(&mut self, cx: &mut Context<Self>) {
@@ -2529,7 +2854,7 @@ impl YtmApp {
     /// YouTube Music does.
     fn rate(&mut self, track: Track, status: LikeStatus, cx: &mut Context<Self>) {
         if !self.signed_in {
-            self.show_notice("Zum Bewerten bitte anmelden", cx);
+            self.show_notice(i18n::t("Zum Bewerten bitte anmelden"), cx);
             return;
         }
         let is_current = self.current().is_some_and(|t| t.video_id == track.video_id);
@@ -2539,14 +2864,14 @@ impl YtmApp {
         let request = self.request(api::rate_request(&track.video_id, status), cx);
         cx.spawn(async move |this, cx| {
             if let Err(err) = request.await {
-                this.update(cx, |this, cx| this.show_notice(format!("Bewerten fehlgeschlagen: {err}"), cx)).ok();
+                this.update(cx, |this, cx| this.show_notice(tr!("Bewerten fehlgeschlagen: {err}", "Rating failed: {err}"), cx)).ok();
             }
         })
         .detach();
         let notice = match status {
-            LikeStatus::Like => "Zu deinen Lieblingssongs hinzugefügt",
-            LikeStatus::Dislike => "Gefällt dir nicht – kommt seltener",
-            LikeStatus::Indifferent => "Bewertung entfernt",
+            LikeStatus::Like => i18n::t("Zu deinen Lieblingssongs hinzugefügt"),
+            LikeStatus::Dislike => i18n::t("Gefällt dir nicht – kommt seltener"),
+            LikeStatus::Indifferent => i18n::t("Bewertung entfernt"),
         };
         self.show_notice(notice, cx);
         if is_current && status == LikeStatus::Dislike {
@@ -2557,7 +2882,7 @@ impl YtmApp {
 
     fn copy_link(&mut self, url: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.show_notice("Link kopiert", cx);
+        self.show_notice(i18n::t("Link kopiert"), cx);
     }
 
     fn add_to_playlist(&mut self, playlist: Collection, track: Track, cx: &mut Context<Self>) {
@@ -2566,8 +2891,8 @@ impl YtmApp {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             this.update(cx, |this, cx| match result {
-                Ok(_) => this.show_notice(format!("Zu „{}“ hinzugefügt", playlist.title), cx),
-                Err(err) => this.show_notice(format!("Hinzufügen fehlgeschlagen: {err}"), cx),
+                Ok(_) => this.show_notice(tr!("Zu „{}“ hinzugefügt", "Added to “{}”", playlist.title), cx),
+                Err(err) => this.show_notice(tr!("Hinzufügen fehlgeschlagen: {err}", "Could not add it: {err}"), cx),
             })
             .ok();
         })
@@ -2586,9 +2911,9 @@ impl YtmApp {
                         page.tracks.retain(|t| t.set_video_id != track.set_video_id);
                         this.collection = Load::Ready(Rc::new(page));
                     }
-                    this.show_notice("Aus der Playlist entfernt", cx);
+                    this.show_notice(i18n::t("Aus der Playlist entfernt"), cx);
                 }
-                Err(err) => this.show_notice(format!("Entfernen fehlgeschlagen: {err}"), cx),
+                Err(err) => this.show_notice(tr!("Entfernen fehlgeschlagen: {err}", "Could not remove it: {err}"), cx),
             })
             .ok();
         })
@@ -2599,7 +2924,8 @@ impl YtmApp {
 
     fn sidebar_width(&self) -> f32 {
         let m = SidebarMetrics::of(self.settings.sidebar_size);
-        if self.settings.sidebar_collapsed { m.collapsed_width } else { m.width }
+        // Collapsed: the card's padding and the row's on each side of the cover.
+        if self.settings.sidebar_collapsed { m.cover + 2. * SIDEBAR_INSET } else { m.width }
     }
 
     /// One playlist in the sidebar: cover and name, or the cover alone when collapsed.
@@ -2624,7 +2950,8 @@ impl YtmApp {
             .cursor_pointer()
             .when(active, |d| d.bg(p::active()))
             .hover(|d| d.bg(p::hover()))
-            .map(|d| if collapsed { d.justify_center() } else { d.px_1p5().when(in_folder.is_some(), |d| d.pl_5()) })
+            .px_1p5()
+            .when(!collapsed && in_folder.is_some(), |d| d.pl_5())
             .child(cover(playlist.thumbnail.clone(), m.cover, false))
             .when(!collapsed, |d| {
                 d.child(
@@ -2655,15 +2982,15 @@ impl YtmApp {
             .when(collapsed, |d| {
                 let subtitle = playlist.subtitle.replace(" • ", " · ");
                 let detail = if subtitle.is_empty() {
-                    "Playlist".to_string()
+                    i18n::t("Playlist").to_string()
                 } else if subtitle.contains("Playlist") {
                     subtitle
                 } else {
-                    format!("Playlist · {subtitle}")
+                    tr!("Playlist · {subtitle}", "Playlist · {subtitle}")
                 };
                 let folder = in_folder
                     .and_then(|id| self.settings.folders.iter().find(|f| f.id == id))
-                    .map(|f| format!("Im Ordner „{}“", f.name));
+                    .map(|f| tr!("Im Ordner „{}“", "In the folder “{}”", f.name));
                 let tip = SidebarTip {
                     thumbnail: playlist.thumbnail.clone(),
                     folder: false,
@@ -2679,9 +3006,9 @@ impl YtmApp {
                 let this = this.clone();
                 let browse_id = browse_id.clone();
                 let folders = folders.clone();
-                menu.submenu_with_icon(Some(Icon::new(Lucide::FolderInput)), "In Ordner verschieben", window, cx, move |mut sub, _, _| {
+                menu.submenu_with_icon(Some(Icon::new(Lucide::FolderInput)), i18n::t("In Ordner verschieben"), window, cx, move |mut sub, _, _| {
                     let (t, id) = (this.clone(), browse_id.clone());
-                    sub = sub.item(PopupMenuItem::new("Neuer Ordner …").icon(Icon::new(Lucide::FolderPlus)).on_click(
+                    sub = sub.item(PopupMenuItem::new(i18n::t("Neuer Ordner …")).icon(Icon::new(Lucide::FolderPlus)).on_click(
                         move |_, window, cx| {
                             t.update(cx, |this, cx| this.start_new_folder(Some(id.clone()), window, cx)).ok();
                         },
@@ -2702,7 +3029,7 @@ impl YtmApp {
                     }
                     if in_folder.is_some() {
                         let (t, id) = (this.clone(), browse_id.clone());
-                        sub = sub.separator().item(PopupMenuItem::new("Aus dem Ordner nehmen").icon(Icon::new(Lucide::X)).on_click(move |_, _, cx| {
+                        sub = sub.separator().item(PopupMenuItem::new(i18n::t("Aus dem Ordner nehmen")).icon(Icon::new(Lucide::X)).on_click(move |_, _, cx| {
                             t.update(cx, |this, cx| this.move_to_folder(id.clone(), None, cx)).ok();
                         }));
                     }
@@ -2735,7 +3062,7 @@ impl YtmApp {
             .cursor_pointer()
             .hover(|d| d.bg(p::hover()))
             .drag_over::<DraggedPlaylist>(|style, _, _, _| style.bg(p::active()))
-            .map(|d| if collapsed { d.justify_center() } else { d.px_1p5() })
+            .px_1p5()
             .child(
                 div()
                     .size(px(m.cover))
@@ -2763,7 +3090,7 @@ impl YtmApp {
                             div()
                                 .text_size(px(m.sub_text))
                                 .text_color(p::faint())
-                                .child(if count == 1 { "1 Playlist".to_string() } else { format!("{count} Playlists") }),
+                                .child(if count == 1 { i18n::t("1 Playlist").to_string() } else { tr!("{count} Playlists", "{count} playlists") }),
                         ),
                 )
                 .child(
@@ -2777,13 +3104,13 @@ impl YtmApp {
                 const SHOWN: usize = 6;
                 let mut extra: Vec<String> = names.iter().take(SHOWN).cloned().collect();
                 if names.len() > SHOWN {
-                    extra.push(format!("und {} weitere", names.len() - SHOWN));
+                    extra.push(tr!("und {} weitere", "and {} more", names.len() - SHOWN));
                 }
                 let tip = SidebarTip {
                     thumbnail: None,
                     folder: true,
                     title: name.clone(),
-                    detail: if count == 1 { "Ordner · 1 Playlist".to_string() } else { format!("Ordner · {count} Playlists") },
+                    detail: if count == 1 { i18n::t("Ordner · 1 Playlist").to_string() } else { tr!("Ordner · {count} Playlists", "Folder · {count} playlists") },
                     extra,
                 };
                 d.tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
@@ -2794,82 +3121,108 @@ impl YtmApp {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(id, cx)))
             .context_menu(move |menu, _, _| {
                 let (rename, delete) = (this.clone(), this.clone());
-                menu.item(PopupMenuItem::new("Umbenennen").icon(Icon::new(Lucide::Pencil)).on_click(move |_, window, cx| {
+                menu.item(PopupMenuItem::new(i18n::t("Umbenennen")).icon(Icon::new(Lucide::Pencil)).on_click(move |_, window, cx| {
                     rename.update(cx, |this, cx| this.start_rename_folder(id, window, cx)).ok();
                 }))
-                .item(PopupMenuItem::new("Ordner löschen").icon(Icon::new(Lucide::Trash)).on_click(move |_, _, cx| {
+                .item(PopupMenuItem::new(i18n::t("Ordner löschen")).icon(Icon::new(Lucide::Trash)).on_click(move |_, _, cx| {
                     delete.update(cx, |this, cx| this.delete_folder(id, cx)).ok();
                 }))
             })
             .into_any_element()
     }
 
-    /// The sidebar's header: "Playlists", and on hover the icon turns into the collapse control.
-    /// Collapsed, the icon alone expands it again.
-    fn render_collapse_toggle(&self, collapsed: bool, cx: &mut Context<Self>) -> AnyElement {
-        let hint = if collapsed { "Seitenleiste ausklappen (Strg+B)" } else { "Seitenleiste einklappen (Strg+B)" };
-        let swap = |rest: Lucide, hover: IconName| {
-            div()
-                .relative()
-                .size_4()
-                .flex_none()
-                .child(div().absolute().top_0().left_0().group_hover("collapse-toggle", |d| d.invisible()).child(Icon::new(rest).size_4()))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .invisible()
-                        .group_hover("collapse-toggle", |d| d.visible())
-                        .child(Icon::new(hover).size_4()),
-                )
-        };
+    /// The sidebar's own button, top left in the sidebar: it stays in the same place whether
+    /// the sidebar is open or not.
+    fn render_collapse_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.settings.sidebar_collapsed;
+        let hint = if collapsed { i18n::t("Seitenleiste ausklappen (Strg+B)") } else { i18n::t("Seitenleiste einklappen (Strg+B)") };
         div()
             .id("collapse-toggle")
-            .group("collapse-toggle")
             .flex()
+            .flex_none()
             .items_center()
-            .gap_2()
-            .h(px(30.))
-            .px_2()
-            .rounded_md()
+            .justify_center()
+            .size(px(SIDEBAR_TOGGLE))
+            .rounded(px(6.))
             .cursor_pointer()
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
             .text_color(p::muted())
-            .hover(|d| d.text_color(p::text()).bg(p::hover()))
-            .child(swap(Lucide::ListMusic, if collapsed { IconName::PanelLeftOpen } else { IconName::PanelLeftClose }))
-            .when(!collapsed, |d| d.child("Playlists"))
+            .hover(|d| d.bg(p::hover()).text_color(p::text()))
+            .child(Icon::new(if collapsed { IconName::PanelLeftOpen } else { IconName::PanelLeftClose }).size_4())
             .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+            .into_any_element()
+    }
+
+    /// Lieblingssongs and Verlauf, pinned on top of the playlists with a tile of their own.
+    fn render_sidebar_pinned(
+        &self,
+        id: &'static str,
+        icon: Lucide,
+        title: &'static str,
+        subtitle: &'static str,
+        collection: Collection,
+        accent: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.settings.sidebar_collapsed;
+        let m = SidebarMetrics::of(self.settings.sidebar_size);
+        let route = Route::Collection(collection);
+        let active = self.route == route;
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .h(px(m.row_height))
+            .rounded_md()
+            .cursor_pointer()
+            .when(active, |d| d.bg(p::active()))
+            .hover(|d| d.bg(p::hover()))
+            .px_1p5()
+            .child(
+                div()
+                    .size(px(m.cover))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px((m.cover / 10.).clamp(3., 8.)))
+                    .bg(if accent { p::accent_soft() } else { p::active() })
+                    .child(Icon::new(icon).size(px(m.icon)).text_color(if accent { p::accent() } else { p::muted() })),
+            )
+            .when(!collapsed, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(m.title_text))
+                                .truncate()
+                                .text_color(if active { p::accent() } else { p::text() })
+                                .child(title),
+                        )
+                        .child(div().text_size(px(m.sub_text)).truncate().text_color(p::faint()).child(subtitle)),
+                )
+            })
+            .when(collapsed, |d| d.tooltip(move |window, cx| Tooltip::new(title).build(window, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
             .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.settings.sidebar_collapsed;
         let m = SidebarMetrics::of(self.settings.sidebar_size);
-        let nav = |id: &'static str, icon: Lucide, label: &'static str, route: Route, active: bool, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_3()
-                .h(px(m.nav_height))
-                .rounded_md()
-                .text_size(px(m.nav_text))
-                .cursor_pointer()
-                .text_color(if active { p::text() } else { p::muted() })
-                .when(active, |d| d.bg(p::active()))
-                .hover(|d| d.bg(p::hover()).text_color(p::text()))
-                .map(|d| if collapsed { d.justify_center() } else { d.px_2p5() })
-                .child(Icon::new(icon).size(px(m.icon)).when(active, |i| i.text_color(p::accent())))
-                .when(!collapsed, |d| d.child(label))
-                .when(collapsed, |d| d.tooltip(move |window, cx| Tooltip::new(label).build(window, cx)))
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
-        };
 
         let mut rows: Vec<AnyElement> = Vec::new();
+        if self.signed_in {
+            rows.push(self.render_sidebar_pinned("pinned-liked", Lucide::Heart, i18n::t("Lieblingssongs"), i18n::t("Deine Likes"), liked_songs(), true, cx));
+            rows.push(self.render_sidebar_pinned("pinned-history", Lucide::Clock, i18n::t("Verlauf"), i18n::t("Zuletzt gehört"), history(), false, cx));
+        }
         match &self.library {
             Load::Ready(list) => {
                 let by_id: HashMap<&str, &Collection> = list.iter().map(|c| (c.browse_id.as_str(), c)).collect();
@@ -2883,6 +3236,10 @@ impl YtmApp {
                     }
                 }
                 for playlist in list.iter() {
+                    // Liked songs are pinned on top already.
+                    if playlist.browse_id == api::LIKED_SONGS_ID {
+                        continue;
+                    }
                     let filed = self.settings.folders.iter().any(|f| f.playlists.contains(&playlist.browse_id));
                     if !filed {
                         rows.push(self.render_sidebar_playlist(playlist, None, cx));
@@ -2894,14 +3251,16 @@ impl YtmApp {
         }
 
         let this = cx.entity().downgrade();
+        // A fixed square with the icon as its only child, so the plus sits in the middle.
         let new_menu = Button::new("new-in-sidebar")
             .ghost()
-            .xsmall()
-            .icon(IconName::Plus)
-            .tooltip("Neue Playlist oder neuer Ordner")
+            .size(px(SIDEBAR_TOGGLE))
+            .p_0()
+            .child(Icon::new(IconName::Plus).size_4())
+            .tooltip(i18n::t("Neue Playlist oder neuer Ordner"))
             .dropdown_menu(move |menu, _, _| {
                 let (playlist, folder) = (this.clone(), this.clone());
-                menu.item(PopupMenuItem::new("Neue Playlist").icon(Icon::new(Lucide::ListPlus)).on_click(move |_, window, cx| {
+                menu.item(PopupMenuItem::new(i18n::t("Neue Playlist")).icon(Icon::new(Lucide::ListPlus)).on_click(move |_, window, cx| {
                     playlist
                         .update(cx, |this, cx| {
                             this.settings.sidebar_collapsed = false;
@@ -2909,54 +3268,62 @@ impl YtmApp {
                         })
                         .ok();
                 }))
-                .item(PopupMenuItem::new("Neuer Ordner").icon(Icon::new(Lucide::FolderPlus)).on_click(move |_, window, cx| {
+                .item(PopupMenuItem::new(i18n::t("Neuer Ordner")).icon(Icon::new(Lucide::FolderPlus)).on_click(move |_, window, cx| {
                     folder.update(cx, |this, cx| this.start_new_folder(None, window, cx)).ok();
                 }))
             });
+        let library_active = self.route == Route::Library;
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .w(px(self.sidebar_width()))
             .h_full()
             .flex_none()
+            .rounded(px(CARD_RADIUS))
+            .overflow_hidden()
+            .bg(p::panel())
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .px_2()
-                    .pt_1()
-                    .child(nav("nav-home", Lucide::House, "Start", Route::Home, self.route == Route::Home, cx))
-                    .child(nav("nav-explore", Lucide::Compass, "Entdecken", Route::Explore, self.route == Route::Explore, cx))
-                    .child(nav(
-                        "nav-library",
-                        Lucide::Library,
-                        "Bibliothek",
-                        Route::Library,
-                        self.route == Route::Library,
-                        cx,
-                    ))
-                    .when(self.signed_in, |d| {
-                        let liked = Route::Collection(liked_songs());
-                        let recent = Route::Collection(history());
-                        let liked_active = self.route == liked;
-                        let recent_active = self.route == recent;
-                        d.child(nav("nav-liked", Lucide::Heart, "Lieblingssongs", liked, liked_active, cx))
-                            .child(nav("nav-history", Lucide::Clock, "Verlauf", recent, recent_active, cx))
-                    }),
-            )
-            .child(
-                div()
-                    .id("sidebar-playlists-header")
-                    .mt_4()
-                    .mb_1()
-                    .h(px(32.))
+                    .id("sidebar-header")
                     .flex()
                     .flex_none()
                     .items_center()
-                    .map(|d| if collapsed { d.justify_center() } else { d.pl_2().pr_2().justify_between() })
-                    .child(self.render_collapse_toggle(collapsed, cx))
+                    .gap_1()
+                    .h(px(52.))
+                    // The toggle's middle lines up with the covers' middle, open or not.
+                    .pl(px(SIDEBAR_INSET + m.cover / 2. - SIDEBAR_TOGGLE / 2.))
+                    .pr_2()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .child(self.render_collapse_toggle(cx))
+                            .when(!collapsed, |d| {
+                                // "Bibliothek" starts where the titles below start.
+                                let toggle_end = SIDEBAR_INSET + m.cover / 2. + SIDEBAR_TOGGLE / 2.;
+                                let titles = SIDEBAR_INSET + m.cover + 12.;
+                                d.child(
+                                    div()
+                                        .id("sidebar-library")
+                                        .ml(px(titles - toggle_end - 6.))
+                                        .px_1p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if library_active { p::text() } else { p::muted() })
+                                        .hover(|d| d.text_color(p::text()))
+                                        .child(i18n::t("Bibliothek"))
+                                        .tooltip(|window, cx| Tooltip::new(i18n::t("Ganze Bibliothek öffnen")).build(window, cx))
+                                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Route::Library, cx))),
+                                )
+                            }),
+                    )
                     .when(!collapsed && self.signed_in, |d| d.child(new_menu))
                     // Dropped here, a playlist leaves its folder.
                     .drag_over::<DraggedPlaylist>(|style, _, _, _| style.bg(p::hover()))
@@ -2972,34 +3339,43 @@ impl YtmApp {
             })
             .child(
                 div()
-                    .id("sidebar-playlists")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_px()
-                            .px_2()
-                            .pb_2()
-                            .children(rows)
-                            .when(!collapsed && !self.signed_in && self.page_ready, |d| {
-                                d.child(
-                                    div()
-                                        .px_2p5()
-                                        .text_xs()
-                                        .line_height(rems(1.4))
-                                        .text_color(p::faint())
-                                        .child("Melde dich oben rechts an, um deine Playlists zu sehen."),
-                                )
-                            }),
-                    ),
+                            .id("sidebar-playlists")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sidebar_scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_px()
+                                    .px_2()
+                                    .pb_2()
+                                    .children(rows)
+                                    .when(!collapsed && !self.signed_in && self.page_ready, |d| {
+                                        d.child(
+                                            div()
+                                                .px_2p5()
+                                                .text_xs()
+                                                .line_height(rems(1.4))
+                                                .text_color(p::faint())
+                                                .child(i18n::t("Melde dich oben rechts an, um deine Playlists zu sehen.")),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(Scrollbar::vertical(&self.sidebar_scroll))
+                    .children(self.scroll_fades("sidebar", p::panel(), scroll_edges(&self.sidebar_scroll))),
             )
             .when(!collapsed, |d| d.children(self.render_update_line(cx)))
+            .children(card_corners())
     }
 
-    /// The account in the title bar: the photo with a menu when signed in, otherwise a sign-in button.
+    /// The account in the title bar: the photo with a menu when signed in, otherwise a sign-in button.    /// The account in the title bar: the photo with a menu when signed in, otherwise a sign-in button.
     fn render_account_button(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.signed_in {
             let this = cx.entity().downgrade();
@@ -3008,12 +3384,12 @@ impl YtmApp {
                 .ghost()
                 .small()
                 .icon(Icon::new(Lucide::CircleUserRound))
-                .label("Anmelden")
+                .label(i18n::t("Anmelden"))
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                     let (sign_in, settings) = (this.clone(), this.clone());
                     menu.min_w(px(220.))
                         .item(
-                            PopupMenuItem::new("Mit Google anmelden")
+                            PopupMenuItem::new(i18n::t("Mit Google anmelden"))
                                 .icon(Icon::new(Lucide::LogIn))
                                 .disabled(!page_ready)
                                 .on_click(move |_, _, cx| {
@@ -3021,7 +3397,7 @@ impl YtmApp {
                                 }),
                         )
                         .separator()
-                        .item(PopupMenuItem::new("Einstellungen").icon(Icon::new(Lucide::Settings)).on_click(move |_, _, cx| {
+                        .item(PopupMenuItem::new(i18n::t("Einstellungen")).icon(Icon::new(Lucide::Settings)).on_click(move |_, _, cx| {
                             settings.update(cx, |this, cx| this.navigate(Route::Settings, cx)).ok();
                         }))
                 })
@@ -3039,7 +3415,7 @@ impl YtmApp {
             .p_0()
             .rounded(px(17.))
             .child(photo)
-            .tooltip(if account.name.is_empty() { "Google-Konto".to_string() } else { account.name.clone() })
+            .tooltip(if account.name.is_empty() { i18n::t("Google-Konto").to_string() } else { account.name.clone() })
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let mut menu = menu.min_w(px(220.));
                 if !account.name.is_empty() {
@@ -3050,12 +3426,12 @@ impl YtmApp {
                 }
                 let (settings, sign_out) = (this.clone(), this.clone());
                 menu.separator()
-                    .item(PopupMenuItem::new("Google-Konto verwalten").icon(Icon::new(Lucide::CircleUserRound)).on_click(|_, _, cx| cx.open_url("https://myaccount.google.com")))
-                    .item(PopupMenuItem::new("Einstellungen").icon(Icon::new(Lucide::Settings)).on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(i18n::t("Google-Konto verwalten")).icon(Icon::new(Lucide::CircleUserRound)).on_click(|_, _, cx| cx.open_url("https://myaccount.google.com")))
+                    .item(PopupMenuItem::new(i18n::t("Einstellungen")).icon(Icon::new(Lucide::Settings)).on_click(move |_, _, cx| {
                         settings.update(cx, |this, cx| this.navigate(Route::Settings, cx)).ok();
                     }))
                     .separator()
-                    .item(PopupMenuItem::new("Abmelden").icon(Icon::new(Lucide::LogOut)).on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(i18n::t("Abmelden")).icon(Icon::new(Lucide::LogOut)).on_click(move |_, _, cx| {
                         sign_out.update(cx, |this, cx| this.sign_out(cx)).ok();
                     }))
             })
@@ -3115,17 +3491,40 @@ impl YtmApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(36.))
+                    .h(px(38.))
                     .pl_3()
-                    .pr_1p5()
-                    .rounded_lg()
-                    .bg(if focused { p::bg() } else { p::raised() })
+                    .pr_1()
+                    .rounded_full()
+                    .bg(if focused { p::raised() } else { p::control() })
                     .border_1()
-                    .border_color(if focused { p::border_strong() } else { p::border() })
+                    .border_color(if focused { p::border_strong() } else if p::is_light() { p::border() } else { rgba(0x00000000) })
+                    .hover(|d| d.border_color(p::border_strong()))
                     .cursor_text()
                     .child(Icon::new(IconName::Search).size_4().text_color(if focused { p::muted() } else { p::faint() }))
                     .child(div().flex_1().min_w_0().child(Input::new(&self.search_input).appearance(false).cleanable(true)))
                     .when(empty_query && !focused, |d| d.child(kbd("Ctrl K")))
+                    // Entdecken sits at the end of the search, the way a browse button does.
+                    .child(div().w_px().h(px(18.)).mx_1().bg(p::border_strong()))
+                    .child({
+                        let active = self.route == Route::Explore;
+                        div()
+                            .id("title-explore")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_color(if active { p::accent() } else { p::muted() })
+                            .hover(|d| d.bg(p::hover()).text_color(p::text()))
+                            .child(Icon::new(Lucide::Compass).size_4())
+                            .tooltip(|window, cx| Tooltip::new(i18n::t("Entdecken")).build(window, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.navigate(Route::Explore, cx);
+                            }))
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.search_input.update(cx, |state, cx| state.focus(window, cx));
                     })),
@@ -3182,26 +3581,44 @@ impl YtmApp {
                             .flex()
                             .items_center()
                             .gap_0p5()
-                    .child(
-                        Button::new("back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip("Zurück (Alt+←)")
-                            .disabled(self.back_stack.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
-                    )
-                    .child(
-                        Button::new("forward")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowRight)
-                            .tooltip("Vorwärts (Alt+→)")
-                            .disabled(self.forward_stack.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))),
-                    )),
+                    .child(title_button("back", IconName::ArrowLeft, !self.back_stack.is_empty(), i18n::t("Zurück (Alt+←)"))
+                        .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))))
+                    .child(title_button("forward", IconName::ArrowRight, !self.forward_stack.is_empty(), i18n::t("Vorwärts (Alt+→)"))
+                        .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))))),
             )
-            .child(div().id("title-search").occlude().w(px(520.)).min_w(px(240.)).flex_shrink(1.).mx_3().child(search))
+            .child(
+                div()
+                    .id("title-search")
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(580.))
+                    .min_w(px(280.))
+                    .flex_shrink(1.)
+                    .mx_3()
+                    .child({
+                        let home = self.route == Route::Home;
+                        div()
+                            .id("title-home")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(38.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(p::control())
+                            .border_1()
+                            .border_color(if p::is_light() { p::border() } else { rgba(0x00000000) })
+                            .text_color(if home { p::text() } else { p::muted() })
+                            .hover(|d| d.text_color(p::text()).border_color(p::border_strong()))
+                            .child(Icon::new(Lucide::House).size(px(18.)).when(home, |i| i.text_color(p::accent())))
+                            .tooltip(|window, cx| Tooltip::new(i18n::t("Start")).build(window, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.navigate(Route::Home, cx)))
+                    })
+                    .child(div().flex_1().min_w_0().child(search)),
+            )
             .child(
                 div()
                     .flex()
@@ -3267,7 +3684,7 @@ impl YtmApp {
                     .items_center()
                     .gap_3()
                     .child(logo_loader("connect-loader", px(56.)))
-                    .child(div().text_sm().text_color(p::muted()).child("Verbinde mit YouTube Music …")),
+                    .child(div().text_sm().text_color(p::muted()).child(i18n::t("Verbinde mit YouTube Music …"))),
             );
         }
         if let (Route::Collection(_), Load::Ready(_)) = (&self.route, &self.collection) {
@@ -3299,8 +3716,8 @@ impl YtmApp {
 
     fn render_overlay(&self, overlay: Overlay, cx: &mut Context<Self>) -> impl IntoElement {
         let hint = match overlay {
-            Overlay::Login => "Melde dich mit deinem Google-Konto an. Danach geht es automatisch weiter.",
-            Overlay::Consent => "YouTube braucht hier einmal deine Auswahl, danach lädt die Musik.",
+            Overlay::Login => i18n::t("Melde dich mit deinem Google-Konto an. Danach geht es automatisch weiter."),
+            Overlay::Consent => i18n::t("YouTube braucht hier einmal deine Auswahl, danach lädt die Musik."),
         };
         div()
             .flex()
@@ -3322,7 +3739,7 @@ impl YtmApp {
                             Button::new("close-overlay")
                                 .small()
                                 .ghost()
-                                .label("Abbrechen")
+                                .label(i18n::t("Abbrechen"))
                                 .on_click(cx.listener(|this, _, _, cx| this.close_overlay(cx))),
                         )
                     }),
@@ -3332,7 +3749,7 @@ impl YtmApp {
 
     fn render_home(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.home {
-            Load::Ready(shelves) if shelves.is_empty() => empty("Hier ist noch nichts. Hör ein paar Songs, dann füllt sich die Startseite."),
+            Load::Ready(shelves) if shelves.is_empty() => empty(i18n::t("Hier ist noch nichts. Hör ein paar Songs, dann füllt sich die Startseite.")),
             Load::Ready(shelves) => div()
                 .flex()
                 .flex_col()
@@ -3342,14 +3759,14 @@ impl YtmApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(heading(if self.signed_in { "Für dich" } else { "Entdecken" }))
+                        .child(heading(if self.signed_in { i18n::t("Für dich") } else { i18n::t("Entdecken") }))
                         .child(
                             Button::new("refresh-home")
                                 .ghost()
                                 .small()
                                 .icon(Icon::new(Lucide::RefreshCw))
-                                .label("Aktualisieren")
-                                .tooltip("Neue Vorschläge laden")
+                                .label(i18n::t("Aktualisieren"))
+                                .tooltip(i18n::t("Neue Vorschläge laden"))
                                 .on_click(cx.listener(|this, _, _, cx| this.load_home(cx))),
                         ),
                 )
@@ -3363,25 +3780,25 @@ impl YtmApp {
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let account = if self.signed_in {
             settings_row(
-                "Google-Konto",
-                "Angemeldet. Likes, Playlists und Verlauf gehören zu diesem Konto.",
+                i18n::t("Google-Konto"),
+                i18n::t("Angemeldet. Likes, Playlists und Verlauf gehören zu diesem Konto."),
                 Button::new("sign-out")
                     .small()
                     .ghost()
                     .icon(Icon::new(Lucide::LogOut))
-                    .label("Abmelden")
+                    .label(i18n::t("Abmelden"))
                     .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx)))
                     .into_any_element(),
             )
         } else {
             settings_row(
-                "Google-Konto",
-                "Nicht angemeldet. Ohne Konto gibt es Werbung und keine Bibliothek.",
+                i18n::t("Google-Konto"),
+                i18n::t("Nicht angemeldet. Ohne Konto gibt es Werbung und keine Bibliothek."),
                 Button::new("settings-sign-in")
                     .small()
                     .primary()
                     .icon(Icon::new(Lucide::LogIn))
-                    .label("Anmelden")
+                    .label(i18n::t("Anmelden"))
                     .disabled(!self.page_ready)
                     .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))
                     .into_any_element(),
@@ -3389,11 +3806,11 @@ impl YtmApp {
         };
 
         let playback = settings_card(
-            "Wiedergabe",
+            i18n::t("Wiedergabe"),
             vec![settings_row(
-                "Letzte Sitzung fortsetzen",
-                "Beim Start mit derselben Warteschlange an derselben Stelle weitermachen.",
-                Switch::new("resume-switch")
+                i18n::t("Letzte Sitzung fortsetzen"),
+                i18n::t("Beim Start mit derselben Warteschlange an derselben Stelle weitermachen."),
+                AppSwitch::new("resume-switch")
                     .checked(self.settings.resume_session)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_resume_session(*checked, cx)))
                     .into_any_element(),
@@ -3401,20 +3818,20 @@ impl YtmApp {
         );
 
         let integrations = settings_card(
-            "Anzeige außerhalb der App",
+            i18n::t("Anzeige außerhalb der App"),
             vec![
                 settings_row(
-                    "Discord-Status",
-                    "Zeigt in deinem Discord-Profil, welcher Song gerade läuft. Pausiert ist er weg.",
-                    Switch::new("discord-switch")
+                    i18n::t("Discord-Status"),
+                    i18n::t("Zeigt in deinem Discord-Profil, welcher Song gerade läuft. Pausiert ist er weg."),
+                    AppSwitch::new("discord-switch")
                         .checked(self.settings.discord)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_discord(*checked, cx)))
                         .into_any_element(),
                 ),
                 settings_row(
-                    "Windows-Mediensteuerung",
-                    "Song und Cover im Medien-Overlay von Windows, Medientasten der Tastatur.",
-                    Switch::new("media-switch")
+                    i18n::t("Windows-Mediensteuerung"),
+                    i18n::t("Song und Cover im Medien-Overlay von Windows, Medientasten der Tastatur."),
+                    AppSwitch::new("media-switch")
                         .checked(self.settings.system_media)
                         .on_click(cx.listener(|this, checked: &bool, window, cx| this.set_system_media(*checked, window, cx)))
                         .into_any_element(),
@@ -3424,7 +3841,7 @@ impl YtmApp {
 
         let section = self.settings_section;
         let cards: Vec<AnyElement> = match section {
-            SettingsSection::General => vec![settings_card("Konto", vec![account]), playback],
+            SettingsSection::General => vec![settings_card(i18n::t("Konto"), vec![account]), playback],
             SettingsSection::Look => vec![self.render_theme_card(cx), self.render_look_card(cx)],
             SettingsSection::Integrations => vec![integrations],
             SettingsSection::Mods => vec![
@@ -3462,7 +3879,7 @@ impl YtmApp {
             .w_full()
             .max_w(px(980.))
             .mx_auto()
-            .child(div().flex().flex_col().gap_4().child(heading("Einstellungen")).child(nav))
+            .child(div().flex().flex_col().gap_4().child(heading(i18n::t("Einstellungen"))).child(nav))
             .child(
                 div()
                     .flex()
@@ -3497,32 +3914,37 @@ impl YtmApp {
                 .overflow_hidden()
                 .rounded_t(px(9.))
                 .bg(rgb(theme.frame))
-                // sidebar entries, the first one active
-                .children((0..4).map(|row| {
-                    at(0.045, 0.12 + row as f32 * 0.15, if row == 0 { 0.16 } else { 0.12 }, 0.08)
-                        .rounded(px(2.))
-                        .bg(if row == 0 { accent } else { line })
-                        .when(row == 0, |d| d.opacity(0.8))
-                }))
-                // content card with a heading and three covers
+                // the sidebar card with its entries, the first one active
                 .child(
-                    at(0.25, 0.08, 0.71, 0.62)
+                    at(0.03, 0.08, 0.19, 0.7)
+                        .rounded(px(4.))
+                        .bg(rgb(theme.panel))
+                        .border_1()
+                        .border_color(line)
+                        .children((0..4).map(|row| {
+                            at(0.16, 0.1 + row as f32 * 0.2, if row == 0 { 0.66 } else { 0.5 }, 0.11)
+                                .rounded(px(2.))
+                                .bg(if row == 0 { accent } else { line })
+                                .when(row == 0, |d| d.opacity(0.8))
+                        })),
+                )
+                // the content card with a heading and three covers
+                .child(
+                    at(0.25, 0.08, 0.72, 0.7)
                         .rounded(px(4.))
                         .bg(rgb(theme.bg))
                         .border_1()
-                        .border_color(rgb(theme.border))
+                        .border_color(line)
                         .child(at(0.06, 0.13, 0.32, 0.1).rounded(px(2.)).bg(rgb(theme.text)).opacity(0.85))
-                        .children((0..3).map(|tile| at(0.06 + tile as f32 * 0.31, 0.36, 0.26, 0.48).rounded(px(3.)).bg(rgb(theme.raised)))),
+                        .children((0..3).map(|tile| at(0.06 + tile as f32 * 0.31, 0.36, 0.26, 0.48).rounded(px(3.)).bg(rgb(theme.raised)).border_1().border_color(line))),
                 )
-                // the player dock with the accent play button
+                // the player on the frame, with the play button
                 .child(
-                    at(0.25, 0.76, 0.71, 0.17)
-                        .rounded(px(3.))
-                        .bg(rgb(theme.raised))
+                    at(0.25, 0.8, 0.72, 0.16)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(div().size(px(7.)).rounded_full().bg(accent)),
+                        .child(div().size(px(7.)).rounded_full().bg(rgb(theme.text))),
                 );
             div()
                 .id(SharedString::from(format!("theme-{}", theme.name)))
@@ -3554,7 +3976,7 @@ impl YtmApp {
                                 .flex_none()
                                 .text_xs()
                                 .text_color(rgb(theme.muted))
-                                .child(if theme.light { "Hell" } else { "Dunkel" })
+                                .child(if theme.light { i18n::t("Hell") } else { i18n::t("Dunkel") })
                                 .when(selected, |d| d.child(Icon::new(IconName::Check).size_3p5().text_color(accent))),
                         ),
                 )
@@ -3567,8 +3989,8 @@ impl YtmApp {
             .bg(p::wash(0x08))
             .border_1()
             .border_color(p::glass_border())
-            .child(div().px_5().pt_4().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p::text()).child("Theme"))
-            .child(div().px_5().pb_3().text_xs().text_color(p::muted()).child("Farben und Akzent der App, hell oder dunkel."))
+            .child(div().px_5().pt_4().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p::text()).child(i18n::t("Theme")))
+            .child(div().px_5().pb_3().text_xs().text_color(p::muted()).child(i18n::t("Farben und Akzent der App, hell oder dunkel.")))
             .child(div().grid().grid_cols(columns).gap_3().px_4().pb_4().children(cards))
             .into_any_element()
     }
@@ -3578,6 +4000,7 @@ impl YtmApp {
         self.settings.save();
         p::set_theme(index);
         apply_accent(cx);
+        self.ensure_backdrop(cx);
         // The window's own surfaces follow too.
         cx.refresh_windows();
         cx.notify();
@@ -3585,7 +4008,7 @@ impl YtmApp {
 
     fn render_mods_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let switch = |id: &'static str, on: bool, set: fn(&mut Settings, bool)| {
-            Switch::new(id)
+            AppSwitch::new(id)
                 .checked(on)
                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                     set(&mut this.settings, *checked);
@@ -3594,26 +4017,26 @@ impl YtmApp {
                 .into_any_element()
         };
         settings_card(
-            "Mods",
+            i18n::t("Mods"),
             vec![
                 settings_row(
-                    "Werbeblocker",
-                    "Entfernt Werbung aus dem Player, was durchkommt wird übersprungen. Wirkt nach einem Neustart.",
+                    i18n::t("Werbeblocker"),
+                    i18n::t("Entfernt Werbung aus dem Player, was durchkommt wird übersprungen. Wirkt nach einem Neustart."),
                     switch("mod-adblock", self.settings.adblock, |s, on| s.adblock = on),
                 ),
                 settings_row(
-                    "Autoplay",
-                    "Spielt nach dem Ende der Warteschlange ähnliche Songs weiter.",
+                    i18n::t("Autoplay"),
+                    i18n::t("Spielt nach dem Ende der Warteschlange ähnliche Songs weiter."),
                     switch("mod-autoplay", self.settings.autoplay, |s, on| s.autoplay = on),
                 ),
                 settings_row(
-                    "Synchronisierte Songtexte",
-                    "Zeilen mit Zeitstempeln von LRCLIB, die beim Hören mitlaufen.",
+                    i18n::t("Synchronisierte Songtexte"),
+                    i18n::t("Zeilen mit Zeitstempeln von LRCLIB, die beim Hören mitlaufen."),
                     switch("mod-synced", self.settings.synced_lyrics, |s, on| s.synced_lyrics = on),
                 ),
                 settings_row(
-                    "Taskleisten-Steuerung",
-                    "Zurück, Play/Pause und Weiter in der Vorschau der Taskleiste.",
+                    i18n::t("Taskleisten-Steuerung"),
+                    i18n::t("Zurück, Play/Pause und Weiter in der Vorschau der Taskleiste."),
                     switch("mod-taskbar", self.settings.taskbar_buttons, |s, on| s.taskbar_buttons = on),
                 ),
             ],
@@ -3623,17 +4046,17 @@ impl YtmApp {
     fn render_downloads_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_ytdlp = download::find_ytdlp().is_some();
         let mut rows = vec![settings_row(
-            "Speicherort",
+            i18n::t("Speicherort"),
             if has_ytdlp {
-                "MP3 mit Titel, Künstler, Album und Cover, über yt-dlp."
+                i18n::t("MP3 mit Titel, Künstler, Album und Cover, über yt-dlp.")
             } else {
-                "yt-dlp fehlt. Installieren mit: winget install yt-dlp"
+                i18n::t("yt-dlp fehlt. Installieren mit: winget install yt-dlp")
             },
             Button::new("open-downloads")
                 .small()
                 .ghost()
                 .icon(IconName::FolderOpen)
-                .label("Ordner öffnen")
+                .label(i18n::t("Ordner öffnen"))
                 .on_click(cx.listener(|this, _, _, cx| this.open_download_dir(cx)))
                 .into_any_element(),
         )];
@@ -3642,7 +4065,7 @@ impl YtmApp {
                 download::Status::Waiting => "wartet".to_string(),
                 download::Status::Running(fraction) => format!("{:.0} %", fraction * 100.),
                 download::Status::Done(_) => "fertig".to_string(),
-                download::Status::Failed(err) => format!("fehlgeschlagen: {err}"),
+                download::Status::Failed(err) => tr!("fehlgeschlagen: {err}", "failed: {err}"),
             };
             rows.push(
                 div()
@@ -3660,47 +4083,66 @@ impl YtmApp {
                     .into_any_element(),
             );
         }
-        settings_card("Downloads", rows)
+        settings_card(i18n::t("Downloads"), rows)
     }
 
     /// Sidebar size and the glass backdrop.
+    /// Switches the app's language. Fields keep their text, so their hints are set anew;
+    /// YouTube Music's own texts (shelf titles) follow after a restart.
+    fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.language = language;
+        self.settings.save();
+        i18n::set_language(language);
+        for (input, hint) in [
+            (&self.search_input, "Songs, Alben, Künstler suchen"),
+            (&self.new_playlist_input, "Name der Playlist"),
+            (&self.folder_input, "Name des Ordners"),
+            (&self.picker_input, "Playlist suchen oder neu benennen"),
+        ] {
+            input.update(cx, |state, cx| state.set_placeholder(i18n::t(hint), window, cx));
+        }
+        cx.refresh_windows();
+        cx.notify();
+    }
+
     fn render_look_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let sizes = div().flex().items_center().gap_1().p_0p5().rounded_lg().bg(p::raised()).children(
-            SidebarSize::ALL.into_iter().map(|size| {
-                let selected = self.settings.sidebar_size == size;
-                div()
-                    .id(SharedString::from(format!("sidebar-size-{}", size.name())))
-                    .px_3()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .text_sm()
-                    .cursor_pointer()
-                    .text_color(if selected { p::text() } else { p::muted() })
-                    .when(selected, |d| d.bg(p::active()))
-                    .hover(|d| d.text_color(p::text()))
-                    .child(size.name())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.sidebar_size = size;
-                        this.settings.save();
-                        cx.notify();
-                    }))
-            }),
-        );
+        let languages = segmented(Language::ALL.into_iter().map(|language| {
+            let selected = self.settings.language == language;
+            segment(SharedString::from(format!("language-{}", language.code())), language.name(), selected)
+                .on_click(cx.listener(move |this, _, window, cx| this.set_language(language, window, cx)))
+                .into_any_element()
+        }));
+        let sizes = segmented(SidebarSize::ALL.into_iter().map(|size| {
+            let selected = self.settings.sidebar_size == size;
+            segment(SharedString::from(format!("sidebar-size-{}", size.name())), size.name(), selected)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.sidebar_size = size;
+                    this.settings.save();
+                    cx.notify();
+                }))
+                .into_any_element()
+        }));
         settings_card(
-            "Ansicht",
+            i18n::t("Ansicht"),
             vec![
-                settings_row("Seitenleiste", "Größe der Einträge, Cover und Schrift links.", sizes.into_any_element()),
                 settings_row(
-                    "Glas und Cover-Hintergrund",
-                    "Das Cover des laufenden Songs schimmert verschwommen durch die Fläche und wandert langsam.",
-                    Switch::new("ambient-switch")
-                        .checked(self.settings.ambient)
+                    i18n::t("Sprache"),
+                    i18n::t("Sprache der App. Die Texte von YouTube Music folgen nach einem Neustart."),
+                    languages.into_any_element(),
+                ),
+                settings_row(i18n::t("Seitenleiste"), i18n::t("Größe der Einträge, Cover und Schrift links."), sizes.into_any_element()),
+                settings_row(
+                    i18n::t("Cover-Schimmer"),
+                    i18n::t("Das Cover des laufenden Songs färbt den oberen Rand der Seite leicht ein."),
+                    AppSwitch::new("ambient-switch")
+                        .checked(self.ambient_on())
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.settings.ambient = *checked;
+                            if p::is_light() {
+                                this.settings.ambient_light = *checked;
+                            } else {
+                                this.settings.ambient = *checked;
+                            }
                             this.settings.save();
-                            p::set_glass(*checked);
                             this.ensure_backdrop(cx);
                             cx.notify();
                         }))
@@ -3718,15 +4160,15 @@ impl YtmApp {
             _ => None,
         };
         let (dot, detail) = if self.update_checking {
-            (p::faint(), "Suche nach neuen Versionen …".to_string())
+            (p::faint(), i18n::t("Suche nach neuen Versionen …").to_string())
         } else if let Some(release) = &found {
-            (p::accent(), format!("Version {} ist verfügbar", release.version))
+            (p::accent(), tr!("Version {} ist verfügbar", "Version {} is available", release.version))
         } else if let UpdateState::Failed(_) = &self.update {
-            (p::accent(), "Die Installation hat nicht geklappt".to_string())
+            (p::accent(), i18n::t("Die Installation hat nicht geklappt").to_string())
         } else if let Some(at) = self.update_checked_at {
-            (p::good(), format!("Aktuell · geprüft {}", since(at)))
+            (p::good(), tr!("Aktuell · geprüft {}", "Up to date · checked {}", since(at)))
         } else {
-            (p::faint(), "Noch nicht geprüft".to_string())
+            (p::faint(), i18n::t("Noch nicht geprüft").to_string())
         };
         let busy = self.update_checking || matches!(self.update, UpdateState::Installing(_));
 
@@ -3763,7 +4205,7 @@ impl YtmApp {
                     .small()
                     .ghost()
                     .map(|b| if self.update_checking { b.loading(true) } else { b.icon(Icon::new(Lucide::RefreshCw)) })
-                    .label("Nach Updates suchen")
+                    .label(i18n::t("Nach Updates suchen"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.watch_for_updates(true, cx))),
             );
@@ -3786,7 +4228,7 @@ impl YtmApp {
                                 .justify_between()
                                 .text_xs()
                                 .text_color(p::muted())
-                                .child("Wird heruntergeladen …")
+                                .child(i18n::t("Wird heruntergeladen …"))
                                 .child(
                                     div()
                                         .font_family(p::MONO)
@@ -3813,10 +4255,10 @@ impl YtmApp {
                             .small()
                             .primary()
                             .icon(Icon::new(Lucide::RefreshCw))
-                            .label("Jetzt neu starten")
+                            .label(i18n::t("Jetzt neu starten"))
                             .on_click(cx.listener(|this, _, _, cx| this.restart_after_update(cx))),
                     )
-                    .child(div().text_xs().text_color(p::muted()).child("Installiert, wirkt nach dem Neustart."))
+                    .child(div().text_xs().text_color(p::muted()).child(i18n::t("Installiert, wirkt nach dem Neustart.")))
                     .into_any_element(),
                 _ => div()
                     .flex()
@@ -3827,7 +4269,7 @@ impl YtmApp {
                             .small()
                             .primary()
                             .icon(Icon::new(Lucide::Download))
-                            .label("Herunterladen und installieren")
+                            .label(i18n::t("Herunterladen und installieren"))
                             .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
                     )
                     .child(
@@ -3835,7 +4277,7 @@ impl YtmApp {
                             .small()
                             .ghost()
                             .icon(Icon::new(Lucide::ExternalLink))
-                            .label("Auf GitHub")
+                            .label(i18n::t("Auf GitHub"))
                             .on_click(move |_, _, cx| cx.open_url(&page_url)),
                     )
                     .into_any_element(),
@@ -3854,8 +4296,8 @@ impl YtmApp {
                         .flex()
                         .items_baseline()
                         .gap_2()
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Version {}", release.version)))
-                        .children(release.date.as_deref().map(|d| div().text_xs().text_color(p::muted()).child(format!("vom {}", german_date(d))))),
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr!("Version {}", "Version {}", release.version)))
+                        .children(release.date.as_deref().map(|d| div().text_xs().text_color(p::muted()).child(tr!("vom {}", "from {}", german_date(d))))),
                 )
                 .when(!points.is_empty(), |d| {
                     d.child(
@@ -3873,7 +4315,7 @@ impl YtmApp {
                                     .child(div().flex_none().text_color(p::accent()).child("–"))
                                     .child(div().flex_1().min_w_0().child(point))
                             }))
-                            .when(more > 0, |d| d.child(div().pl_4().text_xs().text_color(p::muted()).child(format!("und {more} weitere"))))
+                            .when(more > 0, |d| d.child(div().pl_4().text_xs().text_color(p::muted()).child(tr!("und {more} weitere", "and {more} more"))))
                     )
                 })
                 .child(action)
@@ -3885,7 +4327,7 @@ impl YtmApp {
         };
 
         settings_card(
-            "Version",
+            i18n::t("Version"),
             vec![
                 status.into_any_element(),
                 div()
@@ -3897,21 +4339,21 @@ impl YtmApp {
                     }))
                     .into_any_element(),
                 settings_row(
-                    "Automatisch nach Updates suchen",
-                    "Beim Start und dann alle sechs Stunden.",
-                    Switch::new("update-switch")
+                    i18n::t("Automatisch nach Updates suchen"),
+                    i18n::t("Beim Start und dann alle sechs Stunden."),
+                    AppSwitch::new("update-switch")
                         .checked(self.settings.auto_update)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_auto_update(*checked, cx)))
                         .into_any_element(),
                 ),
                 settings_row(
-                    "Alle Versionen",
-                    "Frühere Versionen und ihre Änderungen auf GitHub.",
+                    i18n::t("Alle Versionen"),
+                    i18n::t("Frühere Versionen und ihre Änderungen auf GitHub."),
                     Button::new("all-releases")
                         .small()
                         .ghost()
                         .icon(Icon::new(Lucide::Github))
-                        .label("Releases")
+                        .label(i18n::t("Releases"))
                         .on_click(|_, _, cx| cx.open_url(updater::RELEASES_PAGE))
                         .into_any_element(),
                 ),
@@ -3925,7 +4367,7 @@ impl YtmApp {
                 .flex()
                 .flex_col()
                 .gap_8()
-                .child(heading("Entdecken"))
+                .child(heading(i18n::t("Entdecken")))
                 .children(shelves.iter().enumerate().map(|(ix, shelf)| self.render_shelf(500 + ix, shelf, cx)))
                 .into_any_element(),
             Load::Failed(err) => error_view(err),
@@ -4077,7 +4519,7 @@ impl YtmApp {
                             .text_color(p::muted())
                             .cursor_pointer()
                             .hover(|d| d.text_color(p::text()).bg(p::hover()))
-                            .child("Alle anzeigen")
+                            .child(i18n::t("Alle anzeigen"))
                             .on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Shelf(whole.clone()), cx))),
                     )
                     .child(
@@ -4090,7 +4532,7 @@ impl YtmApp {
                                     .ghost()
                                     .small()
                                     .icon(IconName::ChevronLeft)
-                                    .tooltip("Zurückblättern")
+                                    .tooltip(i18n::t("Zurückblättern"))
                                     .disabled(!can_back)
                                     .on_click(cx.listener(move |this, _, _, cx| this.page_shelf(shelf_ix, false, cx))),
                             )
@@ -4099,7 +4541,7 @@ impl YtmApp {
                                     .ghost()
                                     .small()
                                     .icon(IconName::ChevronRight)
-                                    .tooltip("Weiterblättern")
+                                    .tooltip(i18n::t("Weiterblättern"))
                                     .disabled(!can_forward)
                                     .on_click(cx.listener(move |this, _, _, cx| this.page_shelf(shelf_ix, true, cx))),
                             ),
@@ -4183,7 +4625,7 @@ impl YtmApp {
                         .items_center()
                         .gap_3()
                         .child(heading(shelf.title.clone()))
-                        .child(div().text_sm().text_color(p::muted()).child(format!("{} Einträge", items.len()))),
+                        .child(div().text_sm().text_color(p::muted()).child(tr!("{} Einträge", "{} items", items.len()))),
                 ),
             )
             .child(grid)
@@ -4260,7 +4702,7 @@ impl YtmApp {
                     .flex()
                     .flex_col()
                     .gap_6()
-                    .child(heading(format!("„{query}“")))
+                    .child(heading(tr!("„{query}“", "“{query}”")))
                     .when(!results.collections.is_empty(), |d| {
                         d.child(
                             div()
@@ -4283,7 +4725,7 @@ impl YtmApp {
                                 })),
                         )
                     })
-                    .child(section_label("Songs"))
+                    .child(section_label(i18n::t("Songs")))
                     .child(self.render_track_list(
                         &TrackList {
                             id: "search",
@@ -4302,7 +4744,7 @@ impl YtmApp {
 
     fn render_library(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.signed_in {
-            return empty("Melde dich an, um deine Bibliothek zu sehen.");
+            return empty(i18n::t("Melde dich an, um deine Bibliothek zu sehen."));
         }
         match &self.library {
             Load::Ready(list) => {
@@ -4315,7 +4757,7 @@ impl YtmApp {
                     .flex()
                     .flex_col()
                     .gap_6()
-                    .child(heading("Bibliothek"))
+                    .child(heading(i18n::t("Bibliothek")))
                     .child(div().grid().grid_cols(columns).gap(px(SHELF_GAP)).children(list.iter().enumerate().map(|(ix, c)| {
                         let target = c.clone();
                         sized_tile(
@@ -4360,6 +4802,12 @@ impl YtmApp {
                 .size_full(),
             )
             .child(Scrollbar::vertical(&self.collection_list))
+            .children({
+                let top = self.collection_list.logical_scroll_top();
+                let scrolled = top.item_ix > 0 || top.offset_in_item > px(0.);
+                let more = self.collection_list.is_scrolled_to_end() == Some(false);
+                self.scroll_fades("collection", p::bg(), (scrolled, more))
+            })
             .into_any_element()
     }
 
@@ -4404,7 +4852,7 @@ impl YtmApp {
             let start = fastrand::usize(..shuffle_tracks.len());
             this.play_list(shuffle_tracks.clone(), start, shuffle_playlist.clone(), cx);
         });
-        let count = if page.tracks.is_empty() { String::new() } else { format!("{} songs", page.tracks.len()) };
+        let count = if page.tracks.is_empty() { String::new() } else { tr!("{} Songs", "{} songs", page.tracks.len()) };
         div()
             .flex()
             .items_end()
@@ -4418,10 +4866,10 @@ impl YtmApp {
                     .gap_2()
                     .min_w_0()
                     .child(section_label(match collection.kind {
-                        CollectionKind::Album => "Album",
-                        CollectionKind::Artist => "Künstler",
-                        CollectionKind::Playlist => "Playlist",
-                        CollectionKind::Other => "Liste",
+                        CollectionKind::Album => i18n::t("Album"),
+                        CollectionKind::Artist => i18n::t("Künstler"),
+                        CollectionKind::Playlist => i18n::t("Playlist"),
+                        CollectionKind::Other => i18n::t("Liste"),
                     }))
                     .child(div().text_3xl().font_weight(FontWeight::BOLD).text_color(p::text()).child(page.title.clone()))
                     .child(div().text_sm().text_color(p::muted()).child(page.subtitle.clone()))
@@ -4436,7 +4884,7 @@ impl YtmApp {
                                     .primary()
                                     .small()
                                     .icon(IconName::Play)
-                                    .label("Abspielen")
+                                    .label(i18n::t("Abspielen"))
                                     .disabled(page.tracks.is_empty())
                                     .on_click(play_all),
                             )
@@ -4445,7 +4893,7 @@ impl YtmApp {
                                     .ghost()
                                     .small()
                                     .icon(Icon::new(Lucide::Shuffle))
-                                    .label("Zufall")
+                                    .label(i18n::t("Zufall"))
                                     .disabled(page.tracks.is_empty())
                                     .on_click(shuffle_all),
                             )
@@ -4455,7 +4903,7 @@ impl YtmApp {
                                     .ghost()
                                     .small()
                                     .icon(Icon::new(Lucide::Download))
-                                    .label("Herunterladen")
+                                    .label(i18n::t("Herunterladen"))
                                     .disabled(page.tracks.is_empty())
                                     .on_click(cx.listener(move |this, _, _, cx| this.download((*tracks).clone(), cx)))
                             })
@@ -4465,7 +4913,7 @@ impl YtmApp {
                                     .ghost()
                                     .small()
                                     .icon(Icon::new(Lucide::Link))
-                                    .tooltip("Link kopieren")
+                                    .tooltip(i18n::t("Link kopieren"))
                                     .on_click(cx.listener(move |this, _, _, cx| this.copy_link(url.clone(), cx)))
                             })
                             .child(div().ml_2().font_family(p::MONO).text_xs().text_color(p::faint()).child(count)),
@@ -4476,7 +4924,7 @@ impl YtmApp {
 
     fn render_track_list(&self, list: &TrackList, cx: &mut Context<Self>) -> AnyElement {
         if list.tracks.is_empty() {
-            return empty("Keine Songs gefunden.");
+            return empty(i18n::t("Keine Songs gefunden."));
         }
         div()
             .flex()
@@ -4488,15 +4936,11 @@ impl YtmApp {
     /// What a song's menu offers; shared by its "…" button and right-click.
     fn track_menu(&self, track: &Track, remove_from: Option<String>, cx: &mut Context<Self>) -> MenuBuilder {
         let this = cx.entity().downgrade();
-        let playlists = match &self.library {
-            Load::Ready(list) => list.clone(),
-            _ => Rc::new(Vec::new()),
-        };
         let signed_in = self.signed_in;
         // The rating is only known for the song that plays.
         let rating = self.like.filter(|_| self.current().is_some_and(|t| t.video_id == track.video_id));
         let track = track.clone();
-        Rc::new(move |menu, window, cx| {
+        Rc::new(move |menu, _, _| {
             let item = |label: &'static str, icon: Lucide, action: Rc<dyn Fn(&mut YtmApp, &mut Window, &mut Context<YtmApp>)>| {
                 let this = this.clone();
                 PopupMenuItem::new(label).icon(Icon::new(icon)).on_click(move |_, window, cx| {
@@ -4505,16 +4949,18 @@ impl YtmApp {
                 })
             };
             let t = track.clone();
-            let mut menu = menu.item(item("Als Nächstes spielen", Lucide::ListEnd, Rc::new(move |this, _, cx| this.add_to_queue(t.clone(), cx))));
+            let mut menu = menu.item(item(i18n::t("Als Nächstes spielen"), Lucide::ListStart, Rc::new(move |this, _, cx| this.add_to_queue(t.clone(), true, cx))));
             let t = track.clone();
-            menu = menu.item(item("Song-Radio starten", Lucide::Radio, Rc::new(move |this, _, cx| this.play_radio(t.clone(), cx))));
+            menu = menu.item(item(i18n::t("Zur Warteschlange hinzufügen"), Lucide::ListEnd, Rc::new(move |this, _, cx| this.add_to_queue(t.clone(), false, cx))));
             let t = track.clone();
-            menu = menu.item(item("Herunterladen", Lucide::Download, Rc::new(move |this, _, cx| this.download(vec![t.clone()], cx))));
+            menu = menu.item(item(i18n::t("Song-Radio starten"), Lucide::Radio, Rc::new(move |this, _, cx| this.play_radio(t.clone(), cx))));
+            let t = track.clone();
+            menu = menu.item(item(i18n::t("Herunterladen"), Lucide::Download, Rc::new(move |this, _, cx| this.download(vec![t.clone()], cx))));
             if signed_in {
                 let (t, status) = (track.clone(), rating);
                 menu = menu.separator().item(item(
-                    if status == Some(LikeStatus::Like) { "Like entfernen" } else { "Liken" },
-                    Lucide::ThumbsUp,
+                    if status == Some(LikeStatus::Like) { i18n::t("Aus Lieblingssongs entfernen") } else { i18n::t("Zu Lieblingssongs") },
+                    Lucide::Heart,
                     Rc::new(move |this, _, cx| {
                         let next = if status == Some(LikeStatus::Like) { LikeStatus::Indifferent } else { LikeStatus::Like };
                         this.rate(t.clone(), next, cx)
@@ -4522,7 +4968,7 @@ impl YtmApp {
                 ));
                 let t = track.clone();
                 menu = menu.item(item(
-                    if status == Some(LikeStatus::Dislike) { "Dislike entfernen" } else { "Gefällt mir nicht" },
+                    if status == Some(LikeStatus::Dislike) { i18n::t("Dislike entfernen") } else { i18n::t("Gefällt mir nicht") },
                     Lucide::ThumbsDown,
                     Rc::new(move |this, _, cx| {
                         let next = if status == Some(LikeStatus::Dislike) { LikeStatus::Indifferent } else { LikeStatus::Dislike };
@@ -4531,45 +4977,29 @@ impl YtmApp {
                 ));
             }
             let url = track.share_url();
-            menu = menu.item(item("Link kopieren", Lucide::Link, Rc::new(move |this, _, cx| this.copy_link(url.clone(), cx))));
+            menu = menu.item(item(i18n::t("Link kopieren"), Lucide::Link, Rc::new(move |this, _, cx| this.copy_link(url.clone(), cx))));
             if let Some(artist) = track.artist_page() {
                 menu = menu.separator().item(item(
-                    "Zum Künstler",
+                    i18n::t("Zum Künstler"),
                     Lucide::CircleUserRound,
                     Rc::new(move |this, _, cx| this.navigate(Route::Collection(artist.clone()), cx)),
                 ));
             }
             if let Some(album) = track.album_page() {
-                menu = menu.item(item("Zum Album", Lucide::Disc3, Rc::new(move |this, _, cx| this.navigate(Route::Collection(album.clone()), cx))));
+                menu = menu.item(item(i18n::t("Zum Album"), Lucide::Disc3, Rc::new(move |this, _, cx| this.navigate(Route::Collection(album.clone()), cx))));
             }
             if signed_in {
-                let playlists = playlists.clone();
-                let this = this.clone();
-                let track = track.clone();
-                menu = menu.separator().submenu_with_icon(Some(Icon::new(Lucide::ListPlus)), "Zu Playlist hinzufügen", window, cx, move |mut sub, _, _| {
-                    let new_this = this.clone();
-                    let new_track = track.clone();
-                    sub = sub.item(PopupMenuItem::new("Neue Playlist …").icon(Icon::new(Lucide::Plus)).on_click(move |_, window, cx| {
-                        new_this.update(cx, |this, cx| this.start_new_playlist(Some(new_track.clone()), window, cx)).ok();
-                    }));
-                    if !playlists.is_empty() {
-                        sub = sub.separator();
-                    }
-                    for playlist in playlists.iter() {
-                        let this = this.clone();
-                        let track = track.clone();
-                        let playlist = playlist.clone();
-                        sub = sub.item(PopupMenuItem::new(playlist.title.clone()).on_click(move |_, _, cx| {
-                            this.update(cx, |this, cx| this.add_to_playlist(playlist.clone(), track.clone(), cx)).ok();
-                        }));
-                    }
-                    sub
-                });
+                let t = track.clone();
+                menu = menu.separator().item(item(
+                    i18n::t("Zu Playlist hinzufügen …"),
+                    Lucide::ListPlus,
+                    Rc::new(move |this, window, cx| this.open_playlist_picker(t.clone(), window, cx)),
+                ));
             }
             if let Some(playlist_id) = remove_from.clone().filter(|_| track.set_video_id.is_some()) {
                 let t = track.clone();
                 menu = menu.item(item(
-                    "Aus dieser Playlist entfernen",
+                    i18n::t("Aus dieser Playlist entfernen"),
                     Lucide::Trash,
                     Rc::new(move |this, _, cx| this.remove_from_playlist(playlist_id.clone(), t.clone(), cx)),
                 ));
@@ -4690,7 +5120,9 @@ impl YtmApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Ellipsis)
-                    .dropdown_menu({
+                    // Below the button and right-aligned to it; gpui flips it upward near
+                    // the bottom of the window, so it always hangs off a corner.
+                    .dropdown_menu_with_anchor(Anchor::TopRight, {
                         let menu = menu.clone();
                         move |m, window, cx| menu(m, window, cx)
                     }),
@@ -4761,7 +5193,7 @@ impl YtmApp {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Close)
-                                        .tooltip("Aus der Warteschlange")
+                                        .tooltip(i18n::t("Aus der Warteschlange"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.remove_from_queue(ix, cx);
@@ -4799,15 +5231,15 @@ impl YtmApp {
                             .flex()
                             .items_baseline()
                             .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p::text()).child("Warteschlange"))
-                            .child(div().text_xs().text_color(p::faint()).child(format!("{upcoming} als Nächstes"))),
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p::text()).child(i18n::t("Warteschlange")))
+                            .child(div().text_xs().text_color(p::faint()).child(tr!("{upcoming} als Nächstes", "{upcoming} up next"))),
                     )
                     .child(
                         Button::new("clear-queue")
                             .ghost()
                             .xsmall()
-                            .label("Leeren")
-                            .tooltip("Alles nach dem aktuellen Song entfernen")
+                            .label(i18n::t("Leeren"))
+                            .tooltip(i18n::t("Alles nach dem aktuellen Song entfernen"))
                             .disabled(upcoming == 0)
                             .on_click(cx.listener(|this, _, _, cx| this.clear_upcoming(cx))),
                     ),
@@ -4825,7 +5257,8 @@ impl YtmApp {
                     .size_full()
                     .px_2()
                     .pb_2(),
-                ),
+                )
+                .children(self.scroll_fades("queue", p::bg(), scroll_edges(&self.queue_scroll.0.borrow().base_handle))),
             )
     }
 
@@ -4867,7 +5300,7 @@ impl YtmApp {
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p::text())
-                        .child("Songtext"),
+                        .child(i18n::t("Songtext")),
                 )
                 .child(
                     div()
@@ -4880,7 +5313,7 @@ impl YtmApp {
                         .overflow_y_scroll()
                         .px_5()
                         .pb_6()
-                        .child(div().pb_2().font_family(p::MONO).text_xs().text_color(p::faint()).child("Quelle: LRCLIB"))
+                        .child(div().pb_2().font_family(p::MONO).text_xs().text_color(p::faint()).child(i18n::t("Quelle: LRCLIB")))
                         .children(rows),
                 )
                 .into_any_element();
@@ -4896,7 +5329,7 @@ impl YtmApp {
             Load::Ready(None) => div()
                 .text_sm()
                 .text_color(p::muted())
-                .child("Für diesen Song gibt es keinen Songtext.")
+                .child(i18n::t("Für diesen Song gibt es keinen Songtext."))
                 .into_any_element(),
             Load::Failed(err) => div().text_xs().text_color(p::faint()).child(err.clone()).into_any_element(),
             _ => div().flex().justify_center().py_8().child(logo_loader("lyrics-loader", px(32.))).into_any_element(),
@@ -4916,7 +5349,7 @@ impl YtmApp {
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p::text())
-                    .child("Songtext"),
+                    .child(i18n::t("Songtext")),
             )
             .child(div().id("lyrics-scroll").flex_1().min_h_0().overflow_y_scrollbar().px_5().pb_6().child(body))
             .into_any_element()
@@ -4934,29 +5367,22 @@ impl YtmApp {
     fn render_transport(&self, big: bool, cx: &mut Context<Self>) -> Div {
         let has_track = self.current().is_some();
         let play_size = if big { 60. } else { 38. };
-        let button = |id: &'static str| {
-            let b = Button::new(id).ghost();
-            if big { b.large() } else { b.small() }
-        };
         div()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(if big { 14. } else { 6. }))
+            .gap(px(if big { 12. } else { 4. }))
             .child(
-                mode_button(
-                    "shuffle",
-                    "app/shuffle.svg",
-                    self.settings.shuffle,
-                    big,
-                    if self.settings.shuffle { "Zufallswiedergabe: an" } else { "Zufallswiedergabe: aus" },
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
+                transport_button("shuffle", "app/shuffle.svg", big)
+                    .mode(self.settings.shuffle)
+                    .tooltip(if self.settings.shuffle { i18n::t("Zufallswiedergabe: an") } else { i18n::t("Zufallswiedergabe: aus") })
+                    .build()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
             )
             .child(
-                button("prev")
-                    .icon(Icon::empty().path("app/skip-back.svg"))
-                    .disabled(!has_track)
+                transport_button("prev", "app/skip-back.svg", big)
+                    .enabled(has_track)
+                    .build()
                     .on_click(cx.listener(|this, _, _, cx| this.previous(cx))),
             )
             .child(
@@ -4970,9 +5396,9 @@ impl YtmApp {
                     .rounded_full()
                     .bg(if has_track { p::text() } else { p::active() })
                     .text_color(p::frame())
-                    .when(has_track, |d| d.cursor_pointer().hover(|d| d.bg(p::accent())))
+                    .when(has_track, |d| d.cursor_pointer().hover(|d| d.bg(p::accent()).text_color(p::on_accent())))
                     .child(if self.player.buffering && !self.player.paused {
-                        logo_loader("buffering-loader", px(20.))
+                        logo_loader_in("buffering-loader", px(20.), p::frame())
                     } else {
                         Icon::empty()
                             .path(if self.player.paused || !has_track { "app/play.svg" } else { "app/pause.svg" })
@@ -4982,23 +5408,24 @@ impl YtmApp {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
             )
             .child(
-                button("next")
-                    .icon(Icon::empty().path("app/skip-forward.svg"))
-                    .disabled(!has_track)
+                transport_button("next", "app/skip-forward.svg", big)
+                    .enabled(has_track)
+                    .build()
                     .on_click(cx.listener(|this, _, _, cx| this.next(cx))),
             )
             .child(
-                mode_button(
+                transport_button(
                     "repeat",
                     if self.settings.repeat == Repeat::One { "app/repeat-once.svg" } else { "app/repeat.svg" },
-                    self.settings.repeat != Repeat::Off,
                     big,
-                    match self.settings.repeat {
-                        Repeat::Off => "Wiederholen: aus",
-                        Repeat::All => "Wiederholen: ganze Warteschlange",
-                        Repeat::One => "Wiederholen: dieser Song",
-                    },
                 )
+                .mode(self.settings.repeat != Repeat::Off)
+                .tooltip(match self.settings.repeat {
+                    Repeat::Off => i18n::t("Wiederholen: aus"),
+                    Repeat::All => i18n::t("Wiederholen: ganze Warteschlange"),
+                    Repeat::One => i18n::t("Wiederholen: dieser Song"),
+                })
+                .build()
                 .on_click(cx.listener(|this, _, _, cx| this.cycle_repeat(cx))),
             )
     }
@@ -5014,19 +5441,19 @@ impl YtmApp {
         let fraction = if duration > 0. { (shown_time / duration) as f32 } else { 0. };
         let time = |text: String, align_end: bool| {
             div()
-                .w(px(44.))
+                .w(px(42.))
                 .flex_none()
                 .flex()
                 .when(align_end, |d| d.justify_end())
                 .font_family(p::MONO)
-                .text_xs()
-                .text_color(p::faint())
+                .text_size(px(11.5))
+                .text_color(p::muted())
                 .child(text)
         };
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_3()
             .w_full()
             .child(time(if has_track { api::format_time(shown_time) } else { "-:--".into() }, true))
             .child(div().flex_1().child(self.render_bar(
@@ -5050,11 +5477,11 @@ impl YtmApp {
                     .ghost()
                     .small()
                     .icon(Icon::new(self.volume_icon()))
-                    .tooltip(if self.player.volume == 0 { "Ton an" } else { "Stumm" })
+                    .tooltip(if self.player.volume == 0 { i18n::t("Ton an") } else { i18n::t("Stumm") })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
             )
             .when(with_bar, |d| {
-                d.child(div().w(px(88.)).child(self.render_bar(
+                d.child(div().w(px(96.)).child(self.render_bar(
                     "volume-bar",
                     self.player.volume as f32 / 100.,
                     self.volume_bounds.clone(),
@@ -5065,6 +5492,49 @@ impl YtmApp {
             })
     }
 
+    /// Soft fades over the top and bottom of a scroll area, in the color under it, for the
+    /// edges that have more content beyond them. Each fades in when it is needed and out
+    /// again when it is not, instead of popping. `id` tells the scroll areas apart.
+    fn scroll_fades(&self, id: &str, color: Rgba, (top, bottom): (bool, bool)) -> Vec<AnyElement> {
+        const HEIGHT: f32 = 22.;
+        let mut shown = self.fades_shown.borrow_mut();
+        let mut fades = Vec::new();
+        for (to_top, on) in [(true, top), (false, bottom)] {
+            let key = format!("{id}-fade-{}", if to_top { "top" } else { "bottom" });
+            if on {
+                shown.insert(key.clone());
+            } else if !shown.contains(&key) {
+                continue;
+            }
+            fades.push(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w_full()
+                    .h(px(HEIGHT))
+                    .map(|d| if to_top { d.top_0() } else { d.bottom_0() })
+                    .bg(linear_gradient(
+                        if to_top { 180. } else { 0. },
+                        linear_color_stop(p::with_alpha(color, 0x8c), 0.),
+                        linear_color_stop(p::with_alpha(color, 0), 1.),
+                    ))
+                    .with_animation(
+                        ElementId::Name(format!("{key}-{on}").into()),
+                        Animation::new(Duration::from_millis(220)).with_easing(ease_in_out),
+                        move |d, t| d.opacity(if on { t } else { 1. - t }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        fades
+    }
+
+    /// Whether the cover shimmer is on for the current theme. It only flatters dark themes,
+    /// so light ones have their own switch, off at first.
+    fn ambient_on(&self) -> bool {
+        if p::is_light() { self.settings.ambient_light } else { self.settings.ambient }
+    }
+
     fn open_fullscreen(&mut self, open: bool, cx: &mut Context<Self>) {
         self.fullscreen = open && self.current().is_some();
         cx.notify();
@@ -5072,7 +5542,7 @@ impl YtmApp {
 
     /// Fetches and blurs the playing song's cover for the backdrop, once per song.
     fn ensure_backdrop(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.ambient {
+        if !self.ambient_on() {
             return;
         }
         let Some(track) = self.current().cloned() else { return };
@@ -5099,13 +5569,12 @@ impl YtmApp {
         });
     }
 
-    /// A blurred, slowly drifting copy of the playing song's cover behind the main content,
-    /// as if the page were frosted glass over it. A tiny version of the cover, stretched,
-    /// does the blur.
+    /// A blurred copy of the playing song's cover that tints the top of the content and fades
+    /// into the page further down. A tiny version of the cover, stretched, does the blur.
     /// `width` is the whole content row, side panel included: the image keeps that size
     /// when a panel opens and is only cut off, so nothing behind the glass moves.
     fn render_ambient(&self, width: f32) -> Option<AnyElement> {
-        if !self.settings.ambient {
+        if !self.ambient_on() {
             return None;
         }
         let (key, image) = self.backdrop.clone()?;
@@ -5137,9 +5606,9 @@ impl YtmApp {
                         ),
                 )
                 .child(div().absolute().top_0().left_0().size_full().bg(linear_gradient(
-                    160.,
-                    linear_color_stop(p::with_alpha(p::bg(), 0xc4), 0.),
-                    linear_color_stop(p::with_alpha(p::bg(), 0xe8), 1.),
+                    180.,
+                    linear_color_stop(p::with_alpha(p::bg(), if p::is_light() { 0xd8 } else { 0xb4 }), 0.),
+                    linear_color_stop(p::bg(), 0.55),
                 )))
                 .into_any_element(),
         )
@@ -5180,7 +5649,7 @@ impl YtmApp {
                             .group_hover("now-cover", |d| d.visible())
                             .child(Icon::new(Lucide::Maximize2).size_4().text_color(rgb(0xffffff))),
                     )
-                    .tooltip(|window, cx| Tooltip::new("Vollbild-Player").build(window, cx))
+                    .tooltip(|window, cx| Tooltip::new(i18n::t("Vollbild-Player")).build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| this.open_fullscreen(true, cx)))
                     .into_any_element(),
                 None => cover(None, 54., false),
@@ -5200,7 +5669,7 @@ impl YtmApp {
                             .truncate()
                             .text_color(if has_track { p::text() } else { p::muted() })
                             .when(album.is_some(), |d| d.cursor_pointer().hover(|d| d.underline()))
-                            .child(track.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Nichts läuft".into()))
+                            .child(track.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| i18n::t("Nichts läuft").into()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(album) = &album {
                                     this.navigate(Route::Collection(album.clone()), cx);
@@ -5212,7 +5681,7 @@ impl YtmApp {
                             .font_family(p::MONO)
                             .text_xs()
                             .text_color(p::accent())
-                            .child("Werbung · der Song startet gleich")
+                            .child(i18n::t("Werbung · der Song startet gleich"))
                             .into_any_element()
                     } else {
                         match &track {
@@ -5221,21 +5690,39 @@ impl YtmApp {
                             None => div()
                                 .text_xs()
                                 .text_color(p::muted())
-                                .child("Such dir oben einen Song aus")
+                                .child(i18n::t("Such dir oben einen Song aus"))
                                 .into_any_element(),
                         }
                     }),
             )
-            // A quiet heart when the song is liked; rating and sharing are in the "…" menu.
-            .when(self.like == Some(LikeStatus::Like), |d| {
-                d.child(Icon::new(Lucide::Heart).size_3p5().flex_none().text_color(p::accent()))
+            // The heart likes the song in one click; disliking and sharing are in the "…" menu.
+            .when(has_track && self.signed_in && !self.player.ad, |d| {
+                let liked = self.like == Some(LikeStatus::Like);
+                d.child(
+                    div()
+                        .id("now-like")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_color(if liked { p::accent() } else { p::muted() })
+                        .hover(move |d| if liked { d.bg(p::hover()) } else { d.bg(p::hover()).text_color(p::text()) })
+                        .child(Icon::empty().path(if liked { "app/heart-filled.svg" } else { "app/heart.svg" }).size(px(16.)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(if liked { i18n::t("Aus Lieblingssongs entfernen") } else { i18n::t("Zu Lieblingssongs") }).build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_like(cx))),
+                )
             })
             .children(menu.map(|menu| {
                 Button::new("now-menu")
                     .ghost()
                     .xsmall()
                     .icon(IconName::Ellipsis)
-                    .tooltip("Liken, Teilen und mehr")
+                    .tooltip(i18n::t("Liken, Teilen und mehr"))
                     // Opens upward from the button, so the button stays visible.
                     .dropdown_menu_with_anchor(Anchor::BottomLeft, move |m, window, cx| menu(m, window, cx))
             }));
@@ -5263,7 +5750,7 @@ impl YtmApp {
                     .ghost()
                     .small()
                     .icon(toggle_icon(Lucide::MicVocal, self.side_panel == Some(SidePanel::Lyrics)))
-                    .tooltip("Songtext")
+                    .tooltip(i18n::t("Songtext"))
                     .disabled(!has_track)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Lyrics, cx))),
             )
@@ -5272,7 +5759,7 @@ impl YtmApp {
                     .ghost()
                     .small()
                     .icon(toggle_icon(Lucide::ListMusic, self.side_panel == Some(SidePanel::Queue)))
-                    .tooltip("Warteschlange")
+                    .tooltip(i18n::t("Warteschlange"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Queue, cx))),
             )
             .child(self.render_volume(!compact, cx))
@@ -5281,7 +5768,7 @@ impl YtmApp {
                     .ghost()
                     .small()
                     .icon(Icon::new(Lucide::Maximize2))
-                    .tooltip("Vollbild-Player")
+                    .tooltip(i18n::t("Vollbild-Player"))
                     .disabled(!has_track)
                     .on_click(cx.listener(|this, _, _, cx| this.open_fullscreen(true, cx))),
             );
@@ -5291,12 +5778,8 @@ impl YtmApp {
             .items_center()
             .flex_none()
             .h(px(80.))
-            .px_3()
+            .px_4()
             .gap_4()
-            .rounded_xl()
-            .bg(p::glass_dock())
-            .border_1()
-            .border_color(p::glass_border())
             .child(now_playing)
             .child(center)
             .child(extras.when(compact, |d| d.w_auto()))
@@ -5400,8 +5883,12 @@ impl YtmApp {
                         Button::new("fs-like")
                             .ghost()
                             .small()
-                            .icon(Icon::new(Lucide::ThumbsUp).when(liked, |i| i.text_color(p::accent())))
-                            .tooltip(if liked { "Like entfernen" } else { "Liken" })
+                            .icon(
+                                Icon::empty()
+                                    .path(if liked { "app/heart-filled.svg" } else { "app/heart.svg" })
+                                    .when(liked, |i| i.text_color(p::accent())),
+                            )
+                            .tooltip(if liked { i18n::t("Aus Lieblingssongs entfernen") } else { i18n::t("Zu Lieblingssongs") })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_like(cx))),
                     )
                     .child(
@@ -5409,7 +5896,7 @@ impl YtmApp {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::ThumbsDown).when(disliked, |i| i.text_color(p::accent())))
-                            .tooltip(if disliked { "Dislike entfernen" } else { "Gefällt mir nicht" })
+                            .tooltip(if disliked { i18n::t("Dislike entfernen") } else { i18n::t("Gefällt mir nicht") })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_dislike(cx))),
                     )
                     .child(
@@ -5417,7 +5904,7 @@ impl YtmApp {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Link))
-                            .tooltip("Link kopieren")
+                            .tooltip(i18n::t("Link kopieren"))
                             .on_click(cx.listener(move |this, _, _, cx| this.copy_link(share.clone(), cx))),
                     )
                     .child(
@@ -5425,7 +5912,7 @@ impl YtmApp {
                             .ghost()
                             .small()
                             .icon(toggle_icon(Lucide::MicVocal, self.side_panel == Some(SidePanel::Lyrics)))
-                            .tooltip("Songtext")
+                            .tooltip(i18n::t("Songtext"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Lyrics, cx))),
                     )
                     .child(
@@ -5433,7 +5920,7 @@ impl YtmApp {
                             .ghost()
                             .small()
                             .icon(toggle_icon(Lucide::ListMusic, self.side_panel == Some(SidePanel::Queue)))
-                            .tooltip("Warteschlange")
+                            .tooltip(i18n::t("Warteschlange"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Queue, cx))),
                     )
                     .child(self.render_volume(true, cx)),
@@ -5496,8 +5983,8 @@ impl YtmApp {
                     Button::new("close-fullscreen")
                         .ghost()
                         .icon(Icon::new(IconName::ChevronDown))
-                        .label("Verkleinern")
-                        .tooltip("Zurück zur App (Esc)")
+                        .label(i18n::t("Verkleinern"))
+                        .tooltip(i18n::t("Zurück zur App (Esc)"))
                         .on_click(cx.listener(|this, _, _, cx| this.open_fullscreen(false, cx))),
                 ),
             )
@@ -5510,20 +5997,16 @@ impl Render for YtmApp {
         static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
         FIRST_FRAME.call_once(|| log::info!("first frame rendered"));
         let panel = self.side_panel.filter(|_| self.overlay.is_none() && self.current().is_some());
+        let _ = SidePanel::Queue;
         let focus_handle = self.focus_handle.clone();
         // The border is drawn by `card_corners` on top, so pictures inside cannot cover it.
-        let card = || div().rounded(px(CARD_RADIUS)).overflow_hidden().bg(p::glass());
+        let card = || div().rounded(px(CARD_RADIUS)).overflow_hidden().bg(p::bg());
         let fullscreen = self.fullscreen && self.overlay.is_none() && self.current().is_some();
-        // The dock is as wide as the content column; narrow, it drops the volume bar.
-        let panel_width = match panel {
-            Some(SidePanel::Queue) => 328.,
-            Some(SidePanel::Lyrics) => 348.,
-            None => 0.,
-        };
-        // The dock spans the content and the side panel, so the panel takes nothing from it.
-        let _ = panel_width;
-        let dock_width = f32::from(window.viewport_size().width) - self.sidebar_width() - 16.;
-        let compact_dock = dock_width < 860.;
+        // The player spans the window; narrow, it drops the volume bar.
+        let window_width = f32::from(window.viewport_size().width);
+        let compact_dock = window_width < 980.;
+        // The cover glow is as wide as the content and its side panel together.
+        let ambient_width = window_width - self.sidebar_width() - 24.;
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -5562,73 +6045,56 @@ impl Render for YtmApp {
                     .flex_1()
                     .min_h_0()
                     .gap_2()
-                    .pr_2()
-                    .pb_2()
+                    .px_2()
                     // A click gives the keyboard back to the player first; a text field that is
                     // clicked takes it again in the bubble phase.
                     .capture_any_mouse_down(move |_, window, cx| window.focus(&focus_handle, cx))
                     .child(self.render_sidebar(cx))
-                    // The content and its side panel, with the player docked under both.
                     .child(
-                        div()
+                        card()
+                            .relative()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .gap_2()
-                                    .child(
-                                        card()
-                                            .relative()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .bg(p::bg())
-                                            .children(self.render_ambient(dock_width))
-                                            .child(div().relative().flex().flex_col().size_full().child(self.render_content(cx)))
-                                            .child({
-                                                let width = self.content_width.clone();
-                                                let entity = cx.entity().downgrade();
-                                                canvas(
-                                                    move |bounds, window, _| {
-                                                        let measured = f32::from(bounds.size.width);
-                                                        if (width.get() - measured).abs() > 1. {
-                                                            width.set(measured);
-                                                            // Lay out again with the new width on the next frame.
-                                                            let entity = entity.clone();
-                                                            window.on_next_frame(move |_, cx| {
-                                                                entity.update(cx, |_, cx| cx.notify()).ok();
-                                                            });
-                                                        }
-                                                    },
-                                                    |_, _, _, _| {},
-                                                )
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .size_full()
-                                            })
-                                            .children(card_corners()),
-                                    )
-                                    .map(|d| match panel {
-                                        Some(SidePanel::Queue) => {
-                                            d.child(card().relative().flex_none().child(self.render_queue(cx)).children(card_corners()))
+                            .children(self.render_ambient(ambient_width))
+                            .child(div().relative().flex().flex_col().size_full().child(self.render_content(cx)))
+                            .child({
+                                let width = self.content_width.clone();
+                                let entity = cx.entity().downgrade();
+                                canvas(
+                                    move |bounds, window, _| {
+                                        let measured = f32::from(bounds.size.width);
+                                        if (width.get() - measured).abs() > 1. {
+                                            width.set(measured);
+                                            // Lay out again with the new width on the next frame.
+                                            let entity = entity.clone();
+                                            window.on_next_frame(move |_, cx| {
+                                                entity.update(cx, |_, cx| cx.notify()).ok();
+                                            });
                                         }
-                                        Some(SidePanel::Lyrics) => {
-                                            d.child(card().relative().flex_none().child(self.render_lyrics(cx)).children(card_corners()))
-                                        }
-                                        None => d,
-                                    }),
-                            )
-                            .child(self.render_player_bar(compact_dock, cx)),
-                    ),
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                            })
+                            .children(card_corners()),
+                    )
+                    .map(|d| match panel {
+                        Some(SidePanel::Queue) => {
+                            d.child(card().relative().flex_none().child(self.render_queue(cx)).children(card_corners()))
+                        }
+                        Some(SidePanel::Lyrics) => {
+                            d.child(card().relative().flex_none().child(self.render_lyrics(cx)).children(card_corners()))
+                        }
+                        None => d,
+                    }),
             ))
+            // The player sits on the frame under everything, as wide as the window.
+            .when(!fullscreen, |d| d.child(self.render_player_bar(compact_dock, cx)))
             .when(self.overlay.is_none() && std::env::var_os("YTM_WEB_VISIBLE").is_some(), |d| {
                 d.child(
                     div()
@@ -5640,6 +6106,7 @@ impl Render for YtmApp {
                         .child(self.bridge.read(cx).webview().clone()),
                 )
             })
+            .children(self.playlist_picker.clone().map(|track| self.render_playlist_picker(&track, cx)))
             .children(self.notice.clone().map(|notice| {
                 div()
                     .absolute()
@@ -5678,10 +6145,6 @@ fn section_label(text: &'static str) -> impl IntoElement {
 #[derive(Clone, Copy)]
 struct SidebarMetrics {
     width: f32,
-    /// The sidebar with icons and covers only.
-    collapsed_width: f32,
-    nav_height: f32,
-    nav_text: f32,
     icon: f32,
     row_height: f32,
     cover: f32,
@@ -5694,9 +6157,6 @@ impl SidebarMetrics {
         match size {
             SidebarSize::Kompakt => Self {
                 width: 248.,
-                collapsed_width: 62.,
-                nav_height: 34.,
-                nav_text: 13.5,
                 icon: 16.,
                 row_height: 46.,
                 cover: 34.,
@@ -5705,9 +6165,6 @@ impl SidebarMetrics {
             },
             SidebarSize::Normal => Self {
                 width: 276.,
-                collapsed_width: 70.,
-                nav_height: 40.,
-                nav_text: 14.5,
                 icon: 18.,
                 row_height: 56.,
                 cover: 42.,
@@ -5716,9 +6173,6 @@ impl SidebarMetrics {
             },
             SidebarSize::Gross => Self {
                 width: 308.,
-                collapsed_width: 78.,
-                nav_height: 46.,
-                nav_text: 16.,
                 icon: 20.,
                 row_height: 64.,
                 cover: 50.,
@@ -5739,11 +6193,16 @@ fn large_cover(url: &str) -> String {
 }
 const TITLE_BAR_HEIGHT: f32 = 48.;
 const QUEUE_ROW_HEIGHT: f32 = 56.;
+/// From the sidebar card's edge to a cover: the list's padding (8 px) and the row's (6 px).
+const SIDEBAR_INSET: f32 = 14.;
+/// The sidebar's collapse button.
+const SIDEBAR_TOGGLE: f32 = 30.;
 /// Corner radius of the content card and side panels.
 const CARD_RADIUS: f32 = 12.;
 
 /// The sign of the playing song: four bars in the accent that bounce while music plays,
-/// each a little behind the one before, and rest low when paused.
+/// each a little behind the one before. Paused, they lie flat as four short stubs, so the
+/// sign never freezes in some random pose.
 fn playing_bars(playing: bool, height: f32) -> AnyElement {
     let bar_width = (height / 6.).max(2.);
     div()
@@ -5754,7 +6213,7 @@ fn playing_bars(playing: bool, height: f32) -> AnyElement {
         .children((0..4).map(|ix| {
             let bar = div().w(px(bar_width)).rounded(px(bar_width / 2.)).bg(p::accent());
             if !playing {
-                return bar.h(px(height * [0.35, 0.6, 0.45, 0.3][ix])).into_any_element();
+                return bar.h(px(bar_width)).opacity(0.7).into_any_element();
             }
             bar.with_animation(
                 ElementId::NamedInteger("playing-bar".into(), ix as u64),
@@ -5769,6 +6228,12 @@ fn playing_bars(playing: bool, height: f32) -> AnyElement {
             .into_any_element()
         }))
         .into_any_element()
+}
+
+/// Whether a scroll area has content hidden above and below.
+fn scroll_edges(handle: &ScrollHandle) -> (bool, bool) {
+    let (offset, max) = (handle.offset().y, handle.max_offset().y);
+    (offset < px(-0.5), max > px(0.5) && offset > -max + px(0.5))
 }
 
 /// GPUI clips a card's content to a rectangle, so an image inside would fill the card's
@@ -5801,37 +6266,209 @@ fn card_corners() -> Vec<AnyElement> {
     ]
 }
 
-/// Shuffle or repeat: the icon in the accent on a soft accent pill with a dot under it
-/// while the mode is on, so the state shows without opening the queue.
-fn mode_button(id: &'static str, icon: &'static str, on: bool, big: bool, tooltip: &'static str) -> Stateful<Div> {
-    let size = if big { 46. } else { 34. };
+/// One of the player's small buttons (shuffle, previous, next, repeat), all drawn alike:
+/// just the icon, with the same hover wash as every ghost button. A mode that is on shows
+/// in the accent with a dot under it, without a background of its own.
+fn transport_button(id: &'static str, icon: &'static str, big: bool) -> TransportButton {
+    TransportButton { id, icon, big, on: None, enabled: true, tooltip: None }
+}
+
+struct TransportButton {
+    id: &'static str,
+    icon: &'static str,
+    big: bool,
+    /// Some for shuffle and repeat: whether the mode is on.
+    on: Option<bool>,
+    enabled: bool,
+    tooltip: Option<&'static str>,
+}
+
+impl TransportButton {
+    fn mode(mut self, on: bool) -> Self {
+        self.on = Some(on);
+        self
+    }
+
+    fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    fn tooltip(mut self, tooltip: &'static str) -> Self {
+        self.tooltip = Some(tooltip);
+        self
+    }
+
+    fn build(self) -> Stateful<Div> {
+        let size = if self.big { 44. } else { 32. };
+        let on = self.on.unwrap_or(false);
+        let color = match self.on {
+            _ if !self.enabled => p::faint(),
+            Some(true) => p::accent(),
+            Some(false) => p::muted(),
+            None => p::text(),
+        };
+        let enabled = self.enabled;
+        let tooltip = self.tooltip;
+        div()
+            .id(self.id)
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .rounded(px(6.))
+            .text_color(color)
+            .when(enabled, |d| {
+                d.cursor_pointer().hover(move |d| if on { d.bg(p::hover()) } else { d.bg(p::hover()).text_color(p::text()) })
+            })
+            .child(Icon::empty().path(self.icon).size(px(if self.big { 22. } else { 17. })))
+            .when(on, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(if self.big { 3. } else { 2. }))
+                        .left(relative(0.5))
+                        .ml(px(-2.))
+                        .size(px(4.))
+                        .rounded_full()
+                        .bg(p::accent()),
+                )
+            })
+            .when_some(tooltip, |d, tooltip| d.tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx)))
+    }
+}
+
+/// An on/off switch: a pill with a round knob that sits exactly in the middle of its
+/// height and slides across when switched.
+#[derive(IntoElement)]
+struct AppSwitch {
+    id: ElementId,
+    checked: bool,
+    on_click: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
+}
+
+thread_local! {
+    /// Switches that were clicked, which slide; the others are drawn in place right away.
+    static SWITCHED: RefCell<std::collections::HashSet<String>> = RefCell::default();
+}
+
+impl AppSwitch {
+    fn new(id: impl Into<ElementId>) -> Self {
+        Self { id: id.into(), checked: false, on_click: None }
+    }
+
+    fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    /// Called with the new state.
+    fn on_click(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for AppSwitch {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        const WIDTH: f32 = 36.;
+        const HEIGHT: f32 = 20.;
+        const PAD: f32 = 2.;
+        const KNOB: f32 = HEIGHT - 2. * PAD;
+        const TRAVEL: f32 = WIDTH - KNOB - 2. * PAD;
+        let checked = self.checked;
+        let key = format!("{:?}", self.id);
+        let slides = SWITCHED.with_borrow(|set| set.contains(&key));
+        let knob_color = if checked { p::on_accent() } else { rgb(0xffffff) };
+        let knob = move |k: f32| {
+            div()
+                .absolute()
+                .top(px(PAD))
+                .left(px(PAD + TRAVEL * k))
+                .size(px(KNOB))
+                .rounded_full()
+                .bg(knob_color)
+                .shadow_sm()
+        };
+        let on_click = self.on_click.clone();
+        div()
+            .id(self.id.clone())
+            .relative()
+            .flex_none()
+            .w(px(WIDTH))
+            .h(px(HEIGHT))
+            .rounded_full()
+            .cursor_pointer()
+            .bg(if checked { p::accent() } else { p::border_strong() })
+            .map(|d| {
+                if slides {
+                    d.child(div().absolute().top_0().left_0().size_full().with_animation(
+                        ElementId::Name(format!("{key}-{checked}").into()),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        move |d, t| d.child(knob(if checked { t } else { 1. - t })),
+                    ))
+                } else {
+                    d.child(knob(if checked { 1. } else { 0. }))
+                }
+            })
+            .on_click(move |_, window, cx| {
+                SWITCHED.with_borrow_mut(|set| set.insert(key.clone()));
+                if let Some(handler) = &on_click {
+                    handler(&!checked, window, cx);
+                }
+            })
+    }
+}
+
+/// A round button in the title bar, as big as the account photo next to it.
+fn title_button(id: &'static str, icon: IconName, enabled: bool, tooltip: &'static str) -> Stateful<Div> {
     div()
         .id(id)
-        .relative()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(size))
-        .rounded_full()
-        .cursor_pointer()
-        .text_color(if on { p::accent() } else { p::muted() })
-        .when(on, |d| d.bg(p::accent_soft()))
-        .hover(move |d| if on { d } else { d.bg(p::hover()).text_color(p::text()) })
-        .child(Icon::empty().path(icon).size(px(if big { 22. } else { 17. })))
-        .when(on, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .bottom(px(if big { 4. } else { 3. }))
-                    .left(relative(0.5))
-                    .ml(px(-2.))
-                    .size(px(4.))
-                    .rounded_full()
-                    .bg(p::accent()),
-            )
-        })
+        .size(px(34.))
+        .rounded(px(6.))
+        .text_color(if enabled { p::muted() } else { p::faint() })
+        .when(!enabled, |d| d.opacity(0.6))
+        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(p::hover()).text_color(p::text())))
+        .child(Icon::new(icon).size(px(18.)))
         .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+}
+
+/// A row of choices in a well, the chosen one raised like a card.
+fn segmented(segments: impl IntoIterator<Item = AnyElement>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .p(px(3.))
+        .rounded_lg()
+        .bg(p::wash(0x08))
+        .border_1()
+        .border_color(p::border())
+        .children(segments)
+}
+
+fn segment(id: SharedString, label: &'static str, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .rounded_md()
+        .text_sm()
+        .cursor_pointer()
+        .text_color(if selected { p::text() } else { p::muted() })
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .when(selected, |d| d.bg(p::raised()).border_color(p::border()).shadow_sm())
+        .when(!selected, |d| d.hover(|d| d.text_color(p::text()).bg(p::hover())))
+        .child(label)
 }
 
 /// A keyboard shortcut, as a small key cap.
@@ -5899,9 +6536,9 @@ fn settings_row(title: &'static str, hint: &'static str, control: AnyElement) ->
 fn since(at: Instant) -> String {
     let minutes = at.elapsed().as_secs() / 60;
     match minutes {
-        0 => "gerade eben".into(),
-        1..=59 => format!("vor {minutes} Min."),
-        _ => format!("vor {} Std.", minutes / 60),
+        0 => i18n::t("gerade eben").into(),
+        1..=59 => tr!("vor {minutes} Min.", "{minutes} min ago"),
+        _ => tr!("vor {} Std.", "{} h ago", minutes / 60),
     }
 }
 
@@ -5909,7 +6546,7 @@ fn since(at: Instant) -> String {
 fn german_date(iso: &str) -> String {
     let parts: Vec<&str> = iso.split('-').collect();
     match parts.as_slice() {
-        [year, month, day] => format!("{day}.{month}.{year}"),
+        [year, month, day] => tr!("{day}.{month}.{year}", "{year}-{month}-{day}"),
         _ => iso.to_string(),
     }
 }
@@ -6135,7 +6772,7 @@ fn error_view(err: &str) -> AnyElement {
         .flex_col()
         .items_center()
         .gap_2()
-        .child(div().text_sm().text_color(p::text()).child("Das hat nicht geklappt."))
+        .child(div().text_sm().text_color(p::text()).child(i18n::t("Das hat nicht geklappt.")))
         .child(div().max_w(px(520.)).text_xs().text_color(p::faint()).child(err.to_string()))
         .into_any_element()
 }

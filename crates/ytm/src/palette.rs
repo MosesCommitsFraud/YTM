@@ -1,46 +1,32 @@
-//! The app's look: calm and dark like an editor, with one accent the user picks. Everything visual
-//! reads from here so the colors can change in one place.
+//! The app's look: calm like an editor, with one accent per theme. Everything visual reads
+//! from here so the colors can change in one place.
 //!
-//! The window is a dark frame (title bar, sidebar, player bar) around one raised content
-//! card; side panels are cards of their own.
+//! Three surfaces stack up, each a small step further forward: the frame (title bar and
+//! player bar sit right on it), the sidebar card, and the content card. On dark themes a
+//! step forward is a step lighter, on light themes a step whiter, so the content is always
+//! the "paper" and the frame always the table under it. Menus and dialogs float one step
+//! above the content.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Rgba, px, rgb, rgba};
 
-/// The accent as 0xRRGGBB; the user picks it in Settings.
+/// The accent as 0xRRGGBB; it comes with the theme.
 static ACCENT: AtomicU32 = AtomicU32::new(0x7aa2ff);
 
 pub fn set_accent(color: u32) {
     ACCENT.store(color & 0xffffff, Ordering::Relaxed);
 }
 
-/// Whether panels are see-through over the cover backdrop; a setting.
-static GLASS: AtomicBool = AtomicBool::new(true);
-
-pub fn set_glass(on: bool) {
-    GLASS.store(on, Ordering::Relaxed);
-}
-
-/// The content card and side panels: frosted over the cover backdrop, solid without it.
-pub fn glass() -> Rgba {
-    if GLASS.load(Ordering::Relaxed) { with_alpha(bg(), 0x9e) } else { bg() }
-}
-
-/// The player dock, a little denser than the cards so its controls stay calm.
-pub fn glass_dock() -> Rgba {
-    if GLASS.load(Ordering::Relaxed) { with_alpha(raised(), 0xbd) } else { panel() }
-}
-
-/// The thin light edge that makes a pane read as glass.
+/// The thin edge around the cards.
 pub fn glass_border() -> Rgba {
-    wash(0x14)
+    if is_light() { wash(0x12) } else { wash(0x10) }
 }
 
 /// Hands the palette to gpui-kit's theme, so its menus, fields, switches, sliders and
 /// scrollbars wear the app's colors instead of the stock dark theme. Call it again after
-/// the accent changes.
+/// the theme changes.
 pub fn apply_theme(cx: &mut App) {
     let accent: Hsla = accent().into();
     // gpui-kit's own light or dark defaults first, outside `update`: setting the mode
@@ -49,12 +35,11 @@ pub fn apply_theme(cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.background = bg().into();
         theme.foreground = text().into();
-        theme.muted = raised().into();
+        theme.muted = control().into();
         theme.muted_foreground = muted().into();
         theme.border = border_strong().into();
         theme.input = border_strong().into();
-        // Menus and popovers sit on the same raised surface as the content's own cards;
-        // the row under the pointer gets the same wash as rows everywhere else.
+        // Menus and popovers float one step above the content.
         theme.popover = raised().into();
         theme.popover_foreground = text().into();
         theme.accent = active().into();
@@ -66,10 +51,16 @@ pub fn apply_theme(cx: &mut App) {
         theme.list_hover = hover().into();
         theme.list_active = accent_soft().into();
         theme.primary = accent;
-        theme.primary_hover = Hsla { l: (accent.l + 0.06).min(1.), ..accent };
-        theme.primary_active = Hsla { l: (accent.l - 0.06).max(0.), ..accent };
-        theme.primary_foreground = frame().into();
-        theme.ring = accent;
+        // A filled button changes toward the page under the pointer: darker on light
+        // themes, lighter on dark ones, so the hover shows on both.
+        let step = if is_light() { -0.08 } else { 0.06 };
+        theme.primary_hover = Hsla { l: (accent.l + step).clamp(0., 1.), ..accent };
+        theme.primary_active = Hsla { l: (accent.l + 2. * step).clamp(0., 1.), ..accent };
+        theme.primary_foreground = on_accent().into();
+        // No focus outline around clicked buttons and fields: the app is used with the
+        // mouse, and the outline made it look like a web page.
+        theme.ring = Hsla { a: 0., ..accent };
+        theme.focus_ring = false;
         theme.caret = accent;
         theme.selection = Hsla { a: 0.3, ..accent };
         theme.slider_bar = accent;
@@ -78,22 +69,26 @@ pub fn apply_theme(cx: &mut App) {
         theme.scrollbar_thumb = wash(0x26).into();
         theme.scrollbar_thumb_hover = wash(0x40).into();
         theme.title_bar = frame().into();
-        theme.sidebar = frame().into();
+        theme.sidebar = panel().into();
         theme.radius = px(6.);
         theme.radius_lg = px(10.);
     });
 }
 
-/// One color theme: the dark surfaces and text; the accent is chosen on its own.
+/// One color theme: its surfaces, text and accent.
 pub struct ThemeColors {
     pub name: &'static str,
     /// Dark text on light surfaces.
     pub light: bool,
     /// The color that marks what is active: the playing song, switched-on buttons.
     pub accent: u32,
+    /// Title bar, player bar and the gaps between the cards.
     pub frame: u32,
-    pub bg: u32,
+    /// The sidebar card.
     pub panel: u32,
+    /// The content card and the side panels.
+    pub bg: u32,
+    /// Menus, dialogs, the selected part of a switch: one step above the content.
     pub raised: u32,
     pub border: u32,
     pub border_strong: u32,
@@ -104,14 +99,18 @@ pub struct ThemeColors {
 
 /// The themes in Settings, in their order there: the dark ones, then the light ones.
 pub const THEMES: &[ThemeColors] = &[
-    ThemeColors { name: "Graphit", light: false, accent: 0x7aa2ff, frame: 0x0b0b0d, bg: 0x121215, panel: 0x131316, raised: 0x1a1a1e, border: 0x222227, border_strong: 0x2e2e34, text: 0xe8e6e3, muted: 0x8b8990, faint: 0x5a5960 },
-    ThemeColors { name: "Mitternacht", light: false, accent: 0x8fb4ff, frame: 0x0a0d14, bg: 0x10141d, panel: 0x121722, raised: 0x19202d, border: 0x1f2735, border_strong: 0x2b3546, text: 0xe6eaf2, muted: 0x8590a6, faint: 0x566074 },
-    ThemeColors { name: "Moos", light: false, accent: 0x5fd4b4, frame: 0x0a0d0b, bg: 0x111512, panel: 0x131814, raised: 0x1a201b, border: 0x222a24, border_strong: 0x2e3830, text: 0xe6ebe5, muted: 0x8a968c, faint: 0x5a665c },
-    ThemeColors { name: "Espresso", light: false, accent: 0xf2b45b, frame: 0x0f0c0a, bg: 0x16120f, panel: 0x181411, raised: 0x211b17, border: 0x2a231e, border_strong: 0x382f28, text: 0xefe8e1, muted: 0x9c9085, faint: 0x6a5f56 },
-    ThemeColors { name: "Pflaume", light: false, accent: 0xf08cb4, frame: 0x0e0b10, bg: 0x151118, panel: 0x17131a, raised: 0x201a24, border: 0x29212e, border_strong: 0x362c3c, text: 0xece6ef, muted: 0x968c9c, faint: 0x63596a },
-    ThemeColors { name: "Kohle", light: false, accent: 0xf2f2f2, frame: 0x000000, bg: 0x0a0a0a, panel: 0x0c0c0c, raised: 0x151515, border: 0x1c1c1c, border_strong: 0x282828, text: 0xededed, muted: 0x8a8a8a, faint: 0x555555 },
-    ThemeColors { name: "Papier", light: true, accent: 0x2f6fe4, frame: 0xefece7, bg: 0xfbfaf8, panel: 0xf6f4f0, raised: 0xffffff, border: 0xe2ded7, border_strong: 0xd2cdc5, text: 0x1d1c1a, muted: 0x67645f, faint: 0x9b978f },
-    ThemeColors { name: "Nebel", light: true, accent: 0x13866f, frame: 0xebeef1, bg: 0xf8f9fb, panel: 0xf2f4f7, raised: 0xffffff, border: 0xdde2e8, border_strong: 0xccd3db, text: 0x1a1d22, muted: 0x626b78, faint: 0x97a0ac },
+    ThemeColors { name: "Graphit", light: false, accent: 0x7aa2ff, frame: 0x09090b, panel: 0x0f0f12, bg: 0x141417, raised: 0x1c1c20, border: 0x232328, border_strong: 0x303036, text: 0xe8e6e3, muted: 0x8b8990, faint: 0x5a5960 },
+    ThemeColors { name: "Mitternacht", light: false, accent: 0x8fb4ff, frame: 0x080b11, panel: 0x0d121b, bg: 0x111722, raised: 0x19202d, border: 0x1f2735, border_strong: 0x2b3546, text: 0xe6eaf2, muted: 0x8590a6, faint: 0x566074 },
+    ThemeColors { name: "Moos", light: false, accent: 0x5fd4b4, frame: 0x080a09, panel: 0x0e120f, bg: 0x121713, raised: 0x1a201b, border: 0x222a24, border_strong: 0x2e3830, text: 0xe6ebe5, muted: 0x8a968c, faint: 0x5a665c },
+    ThemeColors { name: "Espresso", light: false, accent: 0xf2b45b, frame: 0x0c0a08, panel: 0x13100d, bg: 0x181411, raised: 0x211b17, border: 0x2a231e, border_strong: 0x382f28, text: 0xefe8e1, muted: 0x9c9085, faint: 0x6a5f56 },
+    ThemeColors { name: "Pflaume", light: false, accent: 0xf08cb4, frame: 0x0b090d, panel: 0x120f15, bg: 0x17131a, raised: 0x201a24, border: 0x29212e, border_strong: 0x362c3c, text: 0xece6ef, muted: 0x968c9c, faint: 0x63596a },
+    ThemeColors { name: "Kohle", light: false, accent: 0xf2f2f2, frame: 0x000000, panel: 0x0a0a0a, bg: 0x0f0f0f, raised: 0x181818, border: 0x1e1e1e, border_strong: 0x2a2a2a, text: 0xededed, muted: 0x8a8a8a, faint: 0x555555 },
+    // The light themes take the app icon's colors: its blue or its red, on white or on its
+    // cream ground. On Creme and Mohn the sidebar is close to the icon's cream (#f6efe2) and
+    // the content a step lighter, about as light as Kreide feels.
+    ThemeColors { name: "Kreide", light: true, accent: 0x3e63dd, frame: 0xefeff1, panel: 0xf7f7f8, bg: 0xffffff, raised: 0xffffff, border: 0xe4e4e7, border_strong: 0xd4d4d8, text: 0x18181b, muted: 0x5f5f68, faint: 0x9a9aa3 },
+    ThemeColors { name: "Creme", light: true, accent: 0x3e63dd, frame: 0xf1e9da, panel: 0xf7f1e6, bg: 0xfcf9f3, raised: 0xfffdf9, border: 0xe6dccb, border_strong: 0xd6c9b2, text: 0x221d17, muted: 0x6a5f50, faint: 0x9c8f7a },
+    ThemeColors { name: "Mohn", light: true, accent: 0xd8383e, frame: 0xf1e9da, panel: 0xf7f1e6, bg: 0xfcf9f3, raised: 0xfffdf9, border: 0xe6dccb, border_strong: 0xd6c9b2, text: 0x221d17, muted: 0x6a5f50, faint: 0x9c8f7a },
 ];
 
 static THEME: AtomicUsize = AtomicUsize::new(0);
@@ -138,26 +137,33 @@ fn theme() -> &'static ThemeColors {
     &THEMES[THEME.load(Ordering::Relaxed).min(THEMES.len() - 1)]
 }
 
-/// The frame: title bar, sidebar and player bar sit directly on it.
+/// The frame: title bar and player bar sit directly on it.
 pub fn frame() -> Rgba {
     rgb(theme().frame)
+}
+/// The sidebar card.
+pub fn panel() -> Rgba {
+    rgb(theme().panel)
 }
 /// The content card and side panels.
 pub fn bg() -> Rgba {
     rgb(theme().bg)
 }
-pub fn panel() -> Rgba {
-    rgb(theme().panel)
-}
-/// Fields, menus and cards inside the content.
+/// Menus, dialogs and cards inside the content.
 pub fn raised() -> Rgba {
     rgb(theme().raised)
 }
-pub fn hover() -> Rgba {
-    wash(0x0d)
+/// Fields and switches at rest: a white well on light themes, a faint lift on dark ones.
+pub fn control() -> Rgba {
+    if is_light() { raised() } else { wash(0x0b) }
 }
+/// The row or button under the pointer; light themes need a firmer wash to show at all.
+pub fn hover() -> Rgba {
+    if is_light() { wash(0x0f) } else { wash(0x0d) }
+}
+/// The selected row.
 pub fn active() -> Rgba {
-    wash(0x17)
+    if is_light() { wash(0x1a) } else { wash(0x17) }
 }
 pub fn border() -> Rgba {
     rgb(theme().border)
@@ -175,12 +181,18 @@ pub fn faint() -> Rgba {
     rgb(theme().faint)
 }
 
-/// A surface color with an alpha (0..=255), for see-through layers over the backdrop.
+/// A surface color with an alpha (0..=255), for see-through layers.
 pub fn with_alpha(color: Rgba, alpha: u8) -> Rgba {
     Rgba { a: alpha as f32 / 255., ..color }
 }
 pub fn accent() -> Rgba {
     rgb(ACCENT.load(Ordering::Relaxed))
+}
+/// Text and icons on the accent: dark on a light accent, white on a dark one.
+pub fn on_accent() -> Rgba {
+    let c = accent();
+    let luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if luma > 0.6 { rgb(0x0b0b0d) } else { rgb(0xffffff) }
 }
 /// The accent as a wash behind highlighted things.
 pub fn accent_soft() -> Rgba {
@@ -188,7 +200,7 @@ pub fn accent_soft() -> Rgba {
 }
 /// The empty part of progress and volume bars.
 pub fn track() -> Rgba {
-    wash(0x1f)
+    if is_light() { wash(0x1a) } else { wash(0x24) }
 }
 pub fn good() -> Rgba {
     rgb(0x4ade80)

@@ -27,6 +27,7 @@ The interface is native Rust. YouTube Music itself runs in one invisible WebView
 | [`instance.rs`](src/instance.rs) | Single instance and WebView2 profile lock |
 | [`settings.rs`](src/settings.rs) | Volume, shuffle, repeat (`%LOCALAPPDATA%\YTM\settings.json`) |
 | [`palette.rs`](src/palette.rs) | Colours and fonts |
+| [`i18n.rs`](src/i18n.rs) | German and English texts |
 
 ## Mods
 

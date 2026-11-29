@@ -113,6 +113,14 @@
     return `SAPISIDHASH ${ts}_${hex}`;
   }
 
+  // The page's request context, in the app's language rather than the account's.
+  function context() {
+    const ctx = JSON.parse(JSON.stringify(cfg("INNERTUBE_CONTEXT", {})));
+    const hl = app().language;
+    if (hl && ctx.client) ctx.client.hl = hl;
+    return ctx;
+  }
+
   // Calls the same internal endpoints the website itself uses.
   async function api(id, endpoint, body) {
     try {
@@ -133,7 +141,7 @@
         method: "POST",
         credentials: "include",
         headers,
-        body: JSON.stringify(Object.assign({ context: cfg("INNERTUBE_CONTEXT", {}) }, body)),
+        body: JSON.stringify(Object.assign({ context: context() }, body)),
       });
       post({ type: "api", id, ok: res.ok, status: res.status, body: await res.text() });
     } catch (err) {

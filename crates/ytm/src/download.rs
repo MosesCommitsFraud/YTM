@@ -109,7 +109,7 @@ pub fn find_ytdlp() -> Option<PathBuf> {
 
 fn run(job: &Job, dir: &Path) {
     let Some(ytdlp) = find_ytdlp() else {
-        job.set(Status::Failed("yt-dlp ist nicht installiert (winget install yt-dlp)".into()));
+        job.set(Status::Failed(crate::i18n::t("yt-dlp ist nicht installiert (winget install yt-dlp)").into()));
         return;
     };
     if let Err(err) = std::fs::create_dir_all(dir) {
@@ -176,7 +176,7 @@ fn run(job: &Job, dir: &Path) {
         (false, _) => {
             let message = last_error.trim_start_matches("ERROR: ").to_string();
             log::warn!("download failed: {message}");
-            job.set(Status::Failed(if message.is_empty() { "yt-dlp ist fehlgeschlagen".into() } else { message }));
+            job.set(Status::Failed(if message.is_empty() { crate::i18n::t("yt-dlp ist fehlgeschlagen").into() } else { message }));
         }
     }
 }

@@ -139,7 +139,7 @@ fn activity(presence: &Presence) -> Activity<'_> {
         .assets(assets)
         .timestamps(timestamps)
         .buttons(vec![Button::new(
-            "Auf YouTube Music anhören",
+            crate::i18n::t("Auf YouTube Music anhören"),
             format!("https://music.youtube.com/watch?v={}", presence.video_id),
         )])
 }

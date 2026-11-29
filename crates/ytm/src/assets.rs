@@ -25,6 +25,7 @@ gpui_kit::assets::icon_assets!(
         Compass,
         ListPlus,
         ListEnd,
+        ListStart,
         Radio,
         MicVocal,
         Clock,
@@ -45,7 +46,7 @@ gpui_kit::assets::icon_assets!(
     ]
 );
 
-/// The player buttons, from Tabler Icons (MIT, see assets/icons/TABLER-LICENSE).
+/// The player buttons and the like heart, from Tabler Icons (MIT, see assets/icons/TABLER-LICENSE).
 const APP_ICONS: &[(&str, &[u8])] = &[
     ("app/shuffle.svg", include_bytes!("../assets/icons/shuffle.svg")),
     ("app/repeat.svg", include_bytes!("../assets/icons/repeat.svg")),
@@ -54,6 +55,8 @@ const APP_ICONS: &[(&str, &[u8])] = &[
     ("app/skip-forward.svg", include_bytes!("../assets/icons/skip-forward.svg")),
     ("app/play.svg", include_bytes!("../assets/icons/play.svg")),
     ("app/pause.svg", include_bytes!("../assets/icons/pause.svg")),
+    ("app/heart.svg", include_bytes!("../assets/icons/heart.svg")),
+    ("app/heart-filled.svg", include_bytes!("../assets/icons/heart-filled.svg")),
     // The outside of a rounded corner, laid over card corners (see `card_corners` in app.rs).
     ("app/corner.svg", include_bytes!("../assets/icons/corner.svg")),
 ];

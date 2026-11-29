@@ -38,9 +38,9 @@ impl SidebarSize {
 
     pub fn name(self) -> &'static str {
         match self {
-            SidebarSize::Kompakt => "Kompakt",
-            SidebarSize::Normal => "Normal",
-            SidebarSize::Gross => "Groß",
+            SidebarSize::Kompakt => crate::i18n::t("Kompakt"),
+            SidebarSize::Normal => crate::i18n::t("Normal"),
+            SidebarSize::Gross => crate::i18n::t("Groß"),
         }
     }
 }
@@ -83,20 +83,28 @@ pub struct Settings {
     /// The sidebar shows icons only.
     pub sidebar_collapsed: bool,
     pub sidebar_size: SidebarSize,
-    /// The playing song's cover, blurred, behind see-through panels.
+    /// The playing song's cover, blurred, tinting the top of the content (dark themes).
     pub ambient: bool,
+    /// The same on light themes, where it is off at first.
+    pub ambient_light: bool,
     /// Index into palette::THEMES.
     pub theme: usize,
     /// Folders the user sorts playlists into. YouTube Music has none, so they live here.
     pub folders: Vec<PlaylistFolder>,
     /// A Windows notification when a new song starts while the app is in the background.
     pub notifications: bool,
-    /// Volume on a cubic curve, finer at low levels (old "exponential volume" mod).
+    /// Volume on a cubic curve, so each step of the slider sounds alike; on by default.
     pub exponential_volume: bool,
+    /// The curve became the default; set once the stored volume was carried over to it.
+    /// Missing in older files, so it reads as false there (not the struct default).
+    #[serde(default)]
+    pub volume_curve: bool,
     pub always_on_top: bool,
     pub start_with_windows: bool,
     /// The page the app opens on: "home", "explore", "library" or "liked".
     pub start_page: String,
+    /// The language of the app and of YouTube Music's own texts.
+    pub language: crate::i18n::Language,
 }
 
 /// A folder in the sidebar holding some of the user's playlists, by browse id.
@@ -128,13 +136,16 @@ impl Default for Settings {
             sidebar_collapsed: false,
             sidebar_size: SidebarSize::default(),
             ambient: true,
+            ambient_light: false,
             theme: 0,
             folders: Vec::new(),
             notifications: true,
-            exponential_volume: false,
+            exponential_volume: true,
+            volume_curve: true,
             always_on_top: false,
             start_with_windows: false,
             start_page: "home".into(),
+            language: crate::i18n::Language::default(),
         }
     }
 }
@@ -183,10 +194,22 @@ impl Session {
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read_to_string(path())
+        let mut settings: Self = std::fs::read_to_string(path())
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Settings from before the curve was the default: switch it on and keep the
+        // loudness the same, so nobody gets a sudden quiet (or loud) song.
+        if !settings.volume_curve {
+            if !settings.exponential_volume {
+                let linear = settings.volume.min(100) as f64 / 100.;
+                settings.volume = (linear.cbrt() * 100.).round() as u32;
+            }
+            settings.exponential_volume = true;
+            settings.volume_curve = true;
+            settings.save();
+        }
+        settings
     }
 
     pub fn save(&self) {

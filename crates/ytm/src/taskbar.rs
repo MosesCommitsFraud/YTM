@@ -121,13 +121,13 @@ mod imp {
         fn buttons(&self, visible: bool, playing: bool) -> [THUMBBUTTON; 3] {
             let flags = if visible { THBF_ENABLED } else { THBF_HIDDEN };
             [
-                button(ID_PREVIOUS, self.previous, "Zurück", flags),
+                button(ID_PREVIOUS, self.previous, crate::i18n::t("Zurück"), flags),
                 if playing {
-                    button(ID_PLAY, self.pause, "Pause", flags)
+                    button(ID_PLAY, self.pause, crate::i18n::t("Pause"), flags)
                 } else {
-                    button(ID_PLAY, self.play, "Abspielen", flags)
+                    button(ID_PLAY, self.play, crate::i18n::t("Abspielen"), flags)
                 },
-                button(ID_NEXT, self.next, "Weiter", flags),
+                button(ID_NEXT, self.next, crate::i18n::t("Weiter"), flags),
             ]
         }
 
