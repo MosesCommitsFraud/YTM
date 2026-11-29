@@ -1,6 +1,6 @@
 # YTM
 
-A YouTube Music desktop app for Windows with a native [GPUI](https://www.gpui.rs) interface,
+A YouTube Music desktop app with a native [GPUI](https://www.gpui.rs) interface,
 built on [gpui-kit](https://gpui-kit.com). Ad blocking, synced lyrics, downloads, playlist
 folders, Discord status and the Windows media keys are built in. German and English.
 
@@ -81,13 +81,10 @@ Debug switches (environment variables):
 
 ## Release
 
-1. Raise `version` in [`Cargo.toml`](Cargo.toml), for example to `2.0.0-alpha.2`.
-2. Commit, then tag and push: `git tag v2.0.0-alpha.2` and `git push origin v2.0.0-alpha.2`.
-
-The [release workflow](../../.github/workflows/release.yml) builds `ytm.exe`, uploads
-`ytm-windows-x64.zip` and marks versions with a `-` suffix as pre-releases. Running apps
-find the release within six hours (or at their next start), download it, replace their
-executable and offer a restart.
+Actions → **Release** → **Run workflow** with a version (e.g. `2.1.0`). The workflow sets
+the version, tags it and builds signed installers and updates for Windows, macOS and Linux
+into a draft release; publishing the draft rolls it out to installed copies. Details, the
+signing key and what users get: [`docs/releasing.md`](docs/releasing.md).
 
 The app icon is drawn in code: [`design/app-icon/export_final.py`](design/app-icon/export_final.py)
 renders it (with headless Chrome) into [`resources/`](resources).
