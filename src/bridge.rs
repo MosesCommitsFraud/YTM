@@ -357,14 +357,31 @@ impl Bridge {
         body: Value,
         cx: &mut Context<Self>,
     ) -> impl Future<Output = Result<Value>> + use<> {
+        let endpoint = Value::from(endpoint);
+        self.send(&move |id| format!("window.__ytm && window.__ytm.api({id}, {endpoint}, {body});"), cx)
+    }
+
+    /// Uploads a picture (base64) to `path` on the page's origin; answers with the upload's JSON.
+    pub fn upload_image(
+        &mut self,
+        path: &str,
+        base64: String,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = Result<Value>> + use<> {
+        let (path, base64) = (Value::from(path), Value::from(base64));
+        self.send(&move |id| format!("window.__ytm && window.__ytm.uploadImage({id}, {path}, {base64});"), cx)
+    }
+
+    /// Runs a page script that answers with an `api` message carrying its id.
+    fn send(
+        &mut self,
+        script: &dyn Fn(u64) -> String,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = Result<Value>> + use<> {
         let id = self.next_id;
         self.next_id += 1;
         let (sender, receiver) = oneshot::channel();
-        let script = format!(
-            "window.__ytm && window.__ytm.api({id}, {}, {});",
-            Value::from(endpoint),
-            body
-        );
+        let script = script(id);
         self.pending.insert(
             id,
             PendingCall {

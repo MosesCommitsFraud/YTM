@@ -143,6 +143,35 @@ pub struct CollectionPage {
     pub continuation: Option<Continuation>,
     /// Carousels below the list: an artist's albums and singles, related releases.
     pub shelves: Vec<Shelf>,
+    /// A playlist of the signed-in account, which it may edit (name, cover).
+    pub owned: bool,
+    /// The playlist's description, as its page shows it.
+    pub description: String,
+    /// Who can see the playlist; known for the account's own playlists.
+    pub privacy: Option<Privacy>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Privacy {
+    Private,
+    Unlisted,
+    Public,
+}
+
+impl Privacy {
+    pub const ALL: [Privacy; 3] = [Privacy::Private, Privacy::Unlisted, Privacy::Public];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Privacy::Private => "PRIVATE",
+            Privacy::Unlisted => "UNLISTED",
+            Privacy::Public => "PUBLIC",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == text)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -172,6 +201,16 @@ pub struct WatchNext {
     pub like_status: Option<LikeStatus>,
     /// Where the song's lyrics can be fetched, if it has any.
     pub lyrics_browse_id: Option<String>,
+    /// Where the player's "Related" tab is fetched from.
+    pub related_browse_id: Option<String>,
+}
+
+/// The player's "Related" tab: songs, playlists and artists like the playing song.
+#[derive(Clone, Debug, Default)]
+pub struct Related {
+    pub shelves: Vec<Shelf>,
+    /// "About the artist", when YouTube Music has a text.
+    pub about: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -263,6 +302,62 @@ pub fn create_playlist_request(title: &str, video_id: Option<&str>) -> (&'static
         body["videoIds"] = json!([video_id]);
     }
     ("playlist/create", body)
+}
+
+/// Where a playlist's own cover picture is uploaded to, in the page's origin.
+pub const PLAYLIST_IMAGE_UPLOAD: &str = "/playlist_image_upload/playlist_custom_thumbnail";
+
+fn custom_thumbnail_key() -> Value {
+    json!({ "type": "PLAYLIST_IMAGE_TYPE_CUSTOM_THUMBNAIL", "name": "studio_square_thumbnail" })
+}
+
+/// Makes an uploaded picture (its `encryptedBlobId`) the playlist's cover.
+pub fn set_playlist_cover_request(playlist_id: &str, blob_id: &str) -> (&'static str, Value) {
+    (
+        "browse/edit_playlist",
+        json!({
+            "playlistId": playlist_id,
+            "actions": [{
+                "action": "ACTION_SET_CUSTOM_THUMBNAIL",
+                "addedCustomThumbnail": { "imageKey": custom_thumbnail_key(), "playlistScottyEncryptedBlobId": blob_id },
+            }],
+        }),
+    )
+}
+
+/// Goes back to the cover YouTube Music makes from the songs.
+pub fn remove_playlist_cover_request(playlist_id: &str) -> (&'static str, Value) {
+    (
+        "browse/edit_playlist",
+        json!({
+            "playlistId": playlist_id,
+            "actions": [{ "action": "ACTION_REMOVE_CUSTOM_THUMBNAIL", "deletedCustomThumbnail": custom_thumbnail_key() }],
+        }),
+    )
+}
+
+/// Renames a playlist and sets its description and who can see it.
+pub fn edit_playlist_request(playlist_id: &str, title: &str, description: &str, privacy: Privacy) -> (&'static str, Value) {
+    (
+        "browse/edit_playlist",
+        json!({
+            "playlistId": playlist_id,
+            "actions": [
+                { "action": "ACTION_SET_PLAYLIST_NAME", "playlistName": title },
+                { "action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": description },
+                { "action": "ACTION_SET_PLAYLIST_PRIVACY", "playlistPrivacy": privacy.as_str() },
+            ],
+        }),
+    )
+}
+
+pub fn delete_playlist_request(playlist_id: &str) -> (&'static str, Value) {
+    ("playlist/delete", json!({ "playlistId": playlist_id }))
+}
+
+/// Whether an edit_playlist call went through.
+pub fn edit_succeeded(response: &Value) -> bool {
+    response.get("status").and_then(Value::as_str).is_none_or(|status| status == "STATUS_SUCCEEDED")
 }
 
 pub fn parse_created_playlist(response: &Value) -> Option<String> {
@@ -742,6 +837,15 @@ pub fn parse_collection(response: &Value) -> CollectionPage {
         tracks,
         continuation: find_continuation(list),
         shelves: parse_home(response),
+        owned: first(response, "musicEditablePlaylistDetailHeaderRenderer").is_some(),
+        description: header
+            .and_then(|h| first(h, "musicDescriptionShelfRenderer"))
+            .map(|shelf| text(shelf.get("description")))
+            .unwrap_or_default(),
+        privacy: first(response, "musicPlaylistEditHeaderRenderer")
+            .and_then(|h| h.get("privacy"))
+            .and_then(Value::as_str)
+            .and_then(Privacy::parse),
     }
 }
 
@@ -795,12 +899,28 @@ pub fn parse_next(response: &Value) -> WatchNext {
             "DISLIKE" => LikeStatus::Dislike,
             _ => LikeStatus::Indifferent,
         });
-    let lyrics_browse_id = all(response, "browseEndpoint")
-        .into_iter()
-        .filter_map(|e| e.get("browseId").and_then(Value::as_str))
-        .find(|id| id.starts_with("MPLYt"))
-        .map(str::to_string);
-    WatchNext { tracks, like_status, lyrics_browse_id }
+    let tab = |prefix: &str| {
+        all(response, "browseEndpoint")
+            .into_iter()
+            .filter_map(|e| e.get("browseId").and_then(Value::as_str))
+            .find(|id| id.starts_with(prefix))
+            .map(str::to_string)
+    };
+    WatchNext {
+        tracks,
+        like_status,
+        lyrics_browse_id: tab("MPLYt"),
+        related_browse_id: tab("MPTRt"),
+    }
+}
+
+pub fn parse_related(response: &Value) -> Related {
+    let about = first(response, "musicDescriptionShelfRenderer").and_then(|shelf| {
+        let body = text(shelf.get("description"));
+        let title = text(shelf.get("header"));
+        (!body.is_empty()).then_some((title, body))
+    });
+    Related { shelves: parse_home(response), about }
 }
 
 pub fn parse_lyrics(response: &Value) -> Option<Lyrics> {

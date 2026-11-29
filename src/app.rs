@@ -300,6 +300,20 @@ impl TileKind {
 enum SidePanel {
     Queue,
     Lyrics,
+    /// Songs, playlists and artists like the playing one, as YouTube Music's "Related" tab.
+    Related,
+}
+
+/// The dialog that renames, describes, shares or deletes one of the account's playlists.
+struct PlaylistEditor {
+    collection: Collection,
+    /// The playlist's page, for whether it is the account's own and its current settings.
+    page: Load<Rc<CollectionPage>>,
+    privacy: api::Privacy,
+    /// The dialog asks "really delete?" instead of showing the fields.
+    confirm_delete: bool,
+    /// A save or delete is on its way.
+    busy: bool,
 }
 
 /// Where the queue came from, so "next" can keep going sensibly.
@@ -377,9 +391,22 @@ pub struct YtmApp {
     _backdrop_task: Task<()>,
     /// Lyrics of the current song: `Ready(None)` when it has none.
     lyrics: Load<Option<Lyrics>>,
+    /// The "Related" tab of the current song: where it is fetched from, and what it holds.
+    /// Fetched only while its panel is open.
+    related_browse_id: Option<String>,
+    related: Load<Rc<api::Related>>,
+    _related_task: Task<()>,
     /// The inline "new playlist" field, and the song to put in it.
     new_playlist_input: Entity<InputState>,
     creating_playlist: Option<Option<Track>>,
+    /// Playlists made in the app that the library has not listed yet: YouTube Music takes
+    /// a few seconds to include a new one, and until then they are added to it here.
+    created_playlists: Vec<Collection>,
+    /// Playlists deleted in the app, kept out of the library while YouTube Music still lists them.
+    deleted_playlists: std::collections::HashSet<String>,
+    playlist_editor: Option<PlaylistEditor>,
+    edit_name_input: Entity<InputState>,
+    edit_description_input: Entity<InputState>,
 
     player: PlayerState,
     like: Option<LikeStatus>,
@@ -468,6 +495,8 @@ impl YtmApp {
         let new_playlist_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Name der Playlist")));
         let folder_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Name des Ordners")));
         let picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Playlist suchen oder neu benennen")));
+        let edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Name der Playlist")));
+        let edit_description_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Beschreibung (optional)")));
         let settings = Settings::load();
         let initial_volume = settings.volume.min(100);
         let focus_handle = cx.focus_handle();
@@ -503,6 +532,16 @@ impl YtmApp {
                     }
                 }
                 _ => {}
+            }),
+            cx.subscribe_in(&edit_name_input, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_playlist_edit(window, cx);
+                }
+            }),
+            cx.subscribe_in(&edit_description_input, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_playlist_edit(window, cx);
+                }
             }),
             cx.subscribe_in(&folder_input, window, |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
@@ -616,8 +655,16 @@ impl YtmApp {
             backdrop_for: None,
             _backdrop_task: Task::ready(()),
             lyrics: Load::Idle,
+            related_browse_id: None,
+            related: Load::Idle,
+            _related_task: Task::ready(()),
             new_playlist_input,
             creating_playlist: None,
+            created_playlists: Vec::new(),
+            deleted_playlists: Default::default(),
+            playlist_editor: None,
+            edit_name_input,
+            edit_description_input,
             player: PlayerState { volume: initial_volume, paused: true, ..Default::default() },
             settings,
             unshuffled: None,
@@ -1381,19 +1428,27 @@ impl YtmApp {
             self.library = Load::Idle;
             return;
         }
-        self.library = Load::Loading;
+        // A refresh keeps the list it has on screen until the new one is there.
+        if !matches!(self.library, Load::Ready(_)) {
+            self.library = Load::Loading;
+        }
         let request = self.request(api::library_playlists_request(), cx);
         cx.spawn(async move |this, cx| {
             let result = request.await;
             this.update(cx, |this, cx| {
-                this.library = match result {
+                match result {
                     Ok(value) => {
-                        let list = api::parse_library_playlists(&value);
+                        let mut list = api::parse_library_playlists(&value);
                         log::info!("library: {} playlists", list.len());
-                        Load::Ready(Rc::new(list))
+                        this.created_playlists.retain(|made| !list.iter().any(|c| c.browse_id == made.browse_id));
+                        list.splice(0..0, this.created_playlists.iter().cloned());
+                        list.retain(|c| !this.deleted_playlists.contains(&c.browse_id));
+                        this.library = Load::Ready(Rc::new(list));
                     }
-                    Err(err) => Load::Failed(err.to_string()),
-                };
+                    // A failed refresh keeps the list that was there.
+                    Err(_) if matches!(this.library, Load::Ready(_)) => {}
+                    Err(err) => this.library = Load::Failed(err.to_string()),
+                }
                 cx.notify();
             })
             .ok();
@@ -1410,6 +1465,8 @@ impl YtmApp {
         self.back_stack.push(previous);
         self.forward_stack.clear();
         self.show_suggestions = false;
+        // A page opened from the fullscreen player (an artist, a related playlist) shows at once.
+        self.fullscreen = false;
         self.open_route(route, cx);
     }
 
@@ -1936,6 +1993,13 @@ impl YtmApp {
             }
             return;
         }
+        if self.playlist_editor.is_some() {
+            if keystroke.key == "escape" {
+                self.close_playlist_editor(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         match keystroke.key.as_str() {
             "space" if !typing && !keystroke.modifiers.modified() => self.toggle(cx),
             "right" if ctrl && !typing => self.next(cx),
@@ -1979,6 +2043,9 @@ impl YtmApp {
         };
         self.like = None;
         self.lyrics = Load::Loading;
+        self.related_browse_id = None;
+        self.related = Load::Idle;
+        self._related_task = Task::ready(());
         self.load_synced_lyrics(track.clone(), cx);
         self.notify_song(&track, cx);
         self.ensure_backdrop(cx);
@@ -2006,6 +2073,10 @@ impl YtmApp {
                 );
                 this.like = next.like_status;
                 this.load_lyrics(track.video_id.clone(), next.lyrics_browse_id.clone(), cx);
+                this.related_browse_id = next.related_browse_id.clone();
+                if this.side_panel == Some(SidePanel::Related) {
+                    this.load_related(cx);
+                }
                 let fills_radio = this.queue_source == QueueSource::Radio
                     && this.radio_pending
                     && this.current().is_some_and(|t| t.video_id == track.video_id);
@@ -2135,8 +2206,42 @@ impl YtmApp {
         .detach();
     }
 
+    /// Fetches the current song's "Related" tab, once per song.
+    fn load_related(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.related, Load::Idle | Load::Failed(_)) {
+            return;
+        }
+        let (Some(browse_id), Some(video_id)) = (self.related_browse_id.clone(), self.current().map(|t| t.video_id.clone())) else {
+            return;
+        };
+        self.related = Load::Loading;
+        let request = self.request(api::browse_request(&browse_id), cx);
+        self._related_task = cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                if this.current().map(|t| t.video_id.as_str()) != Some(video_id.as_str()) {
+                    return;
+                }
+                this.related = match result {
+                    Ok(value) => {
+                        let related = api::parse_related(&value);
+                        log::info!("related: {} shelves", related.shelves.len());
+                        Load::Ready(Rc::new(related))
+                    }
+                    Err(err) => Load::Failed(err.to_string()),
+                };
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
     fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
         self.side_panel = if self.side_panel == Some(panel) { None } else { Some(panel) };
+        if self.side_panel == Some(SidePanel::Related) {
+            self.load_related(cx);
+        }
         // The queue opens at the playing song.
         if self.side_panel == Some(SidePanel::Queue) {
             if let Some(index) = self.queue_index {
@@ -2389,9 +2494,23 @@ impl YtmApp {
             let result = request.await;
             this.update(cx, |this, cx| {
                 match result.map(|value| api::parse_created_playlist(&value)) {
-                    Ok(Some(_)) => {
+                    Ok(Some(id)) => {
                         this.show_notice(tr!("Playlist „{title}“ angelegt", "Created playlist “{title}”"), cx);
-                        this.load_library(cx);
+                        let made = Collection {
+                            browse_id: format!("VL{id}"),
+                            title: title.clone(),
+                            subtitle: String::new(),
+                            thumbnail: track.as_ref().and_then(|t| t.thumbnail.clone()),
+                            kind: CollectionKind::Playlist,
+                        };
+                        if let Load::Ready(list) = &this.library {
+                            let mut list = (**list).clone();
+                            list.insert(0, made.clone());
+                            this.library = Load::Ready(Rc::new(list));
+                        }
+                        this.created_playlists.push(made);
+                        cx.notify();
+                        this.refresh_library_soon(cx);
                     }
                     Ok(None) => this.show_notice(i18n::t("YouTube Music hat keine Playlist angelegt"), cx),
                     Err(err) => this.show_notice(tr!("Anlegen fehlgeschlagen: {err}", "Could not create it: {err}"), cx),
@@ -2401,6 +2520,459 @@ impl YtmApp {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Loads the library again a little later, and once more after that: YouTube Music
+    /// takes a moment to list a new playlist or show a new cover.
+    fn refresh_library_soon(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for wait in [3, 10] {
+                cx.background_executor().timer(Duration::from_secs(wait)).await;
+                if this.update(cx, |this, cx| this.load_library(cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Asks for a picture and makes it the cover of one of the account's playlists.
+    fn pick_playlist_cover(&mut self, collection: Collection, cx: &mut Context<Self>) {
+        let Some(playlist_id) = collection.playlist_id().map(str::to_string) else { return };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(i18n::t("Bild auswählen").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update(cx, |this, cx| this.show_notice(i18n::t("Bild wird hochgeladen …"), cx)).ok();
+            let encoded = cx.background_executor().spawn(async move { playlist_cover_jpeg(&path) }).await;
+            let fail = |this: &mut YtmApp, err: String, cx: &mut Context<YtmApp>| {
+                log::warn!("playlist cover: {err}");
+                this.show_notice(tr!("Bild ändern fehlgeschlagen: {err}", "Could not change the picture: {err}"), cx);
+            };
+            let base64 = match encoded {
+                Ok(base64) => base64,
+                Err(err) => {
+                    this.update(cx, |this, cx| fail(this, format!("{err:#}"), cx)).ok();
+                    return;
+                }
+            };
+            let Ok(upload) = this.update(cx, |this, cx| this.bridge.update(cx, |b, cx| b.upload_image(api::PLAYLIST_IMAGE_UPLOAD, base64, cx))) else {
+                return;
+            };
+            let blob = match upload.await {
+                Ok(value) => value.get("encryptedBlobId").and_then(Value::as_str).map(str::to_string),
+                Err(err) => {
+                    this.update(cx, |this, cx| fail(this, format!("{err:#}"), cx)).ok();
+                    return;
+                }
+            };
+            let Some(blob) = blob else {
+                this.update(cx, |this, cx| fail(this, i18n::t("YouTube Music hat das Bild nicht angenommen").into(), cx)).ok();
+                return;
+            };
+            let Ok(edit) = this.update(cx, |this, cx| this.request(api::set_playlist_cover_request(&playlist_id, &blob), cx)) else {
+                return;
+            };
+            let result = edit.await;
+            this.update(cx, |this, cx| match result {
+                Ok(value) if api::edit_succeeded(&value) => {
+                    this.show_notice(i18n::t("Bild der Playlist geändert"), cx);
+                    this.cover_changed(collection, cx);
+                }
+                Ok(_) => fail(this, i18n::t("YouTube Music hat die Änderung abgelehnt").into(), cx),
+                Err(err) => fail(this, format!("{err:#}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Goes back to the cover YouTube Music makes from the playlist's songs.
+    fn remove_playlist_cover(&mut self, collection: Collection, cx: &mut Context<Self>) {
+        let Some(playlist_id) = collection.playlist_id().map(str::to_string) else { return };
+        let request = self.request(api::remove_playlist_cover_request(&playlist_id), cx);
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| match result {
+                Ok(value) if api::edit_succeeded(&value) => {
+                    this.show_notice(i18n::t("Eigenes Bild entfernt"), cx);
+                    this.cover_changed(collection, cx);
+                }
+                Ok(_) => this.show_notice(i18n::t("YouTube Music hat die Änderung abgelehnt"), cx),
+                Err(err) => this.show_notice(tr!("Bild ändern fehlgeschlagen: {err}", "Could not change the picture: {err}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the dialog for one of the account's playlists; `delete` opens it at "really delete?".
+    fn open_playlist_editor(&mut self, collection: Collection, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.signed_in || collection.playlist_id().is_none() {
+            return;
+        }
+        // The open page already knows the playlist; otherwise it is fetched.
+        let known = match (&self.route, &self.collection) {
+            (Route::Collection(open), Load::Ready(page)) if open.browse_id == collection.browse_id => Some(page.clone()),
+            _ => None,
+        };
+        self.playlist_editor = Some(PlaylistEditor {
+            collection: collection.clone(),
+            page: Load::Loading,
+            privacy: api::Privacy::Private,
+            confirm_delete: delete,
+            busy: false,
+        });
+        match known {
+            Some(page) => self.fill_playlist_editor(page, window, cx),
+            None => {
+                for input in [&self.edit_name_input, &self.edit_description_input] {
+                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                let request = self.request(api::browse_request(&collection.browse_id), cx);
+                let browse_id = collection.browse_id.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = request.await;
+                    this.update_in(cx, |this, window, cx| {
+                        if this.playlist_editor.as_ref().is_none_or(|e| e.collection.browse_id != browse_id) {
+                            return;
+                        }
+                        match result {
+                            Ok(value) => this.fill_playlist_editor(Rc::new(api::parse_collection(&value)), window, cx),
+                            Err(err) => {
+                                if let Some(editor) = &mut this.playlist_editor {
+                                    editor.page = Load::Failed(err.to_string());
+                                }
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn fill_playlist_editor(&mut self, page: Rc<CollectionPage>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.playlist_editor else { return };
+        let title = if page.title.is_empty() { editor.collection.title.clone() } else { page.title.clone() };
+        editor.privacy = page.privacy.unwrap_or(api::Privacy::Private);
+        editor.page = Load::Ready(page.clone());
+        let confirm_delete = editor.confirm_delete;
+        self.edit_name_input.update(cx, |state, cx| state.set_value(title, window, cx));
+        self.edit_description_input.update(cx, |state, cx| state.set_value(page.description.clone(), window, cx));
+        if !confirm_delete {
+            self.edit_name_input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_playlist_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playlist_editor = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// The playlist the editor is for, when it is the account's own and nothing is on its way.
+    fn editable_playlist(&self) -> Option<(Collection, String)> {
+        let editor = self.playlist_editor.as_ref()?;
+        let Load::Ready(page) = &editor.page else { return None };
+        if !page.owned || editor.busy {
+            return None;
+        }
+        Some((editor.collection.clone(), editor.collection.playlist_id()?.to_string()))
+    }
+
+    fn save_playlist_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((collection, playlist_id)) = self.editable_playlist() else { return };
+        if self.playlist_editor.as_ref().is_some_and(|e| e.confirm_delete) {
+            return;
+        }
+        let title = self.edit_name_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            self.edit_name_input.update(cx, |state, cx| state.focus(window, cx));
+            self.show_notice(i18n::t("Die Playlist braucht einen Namen"), cx);
+            return;
+        }
+        let description = self.edit_description_input.read(cx).value().trim().to_string();
+        let privacy = self.playlist_editor.as_ref().map_or(api::Privacy::Private, |e| e.privacy);
+        if let Some(editor) = &mut self.playlist_editor {
+            editor.busy = true;
+        }
+        let request = self.request(api::edit_playlist_request(&playlist_id, &title, &description, privacy), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(editor) = &mut this.playlist_editor {
+                    editor.busy = false;
+                }
+                match result {
+                    Ok(value) if api::edit_succeeded(&value) => {
+                        this.show_notice(i18n::t("Playlist gespeichert"), cx);
+                        this.close_playlist_editor(window, cx);
+                        // The new name shows at once; the library catches up after.
+                        if let Load::Ready(list) = &this.library {
+                            let mut list = (**list).clone();
+                            for c in list.iter_mut().filter(|c| c.browse_id == collection.browse_id) {
+                                c.title = title.clone();
+                            }
+                            this.library = Load::Ready(Rc::new(list));
+                        }
+                        for c in this.created_playlists.iter_mut().filter(|c| c.browse_id == collection.browse_id) {
+                            c.title = title.clone();
+                        }
+                        if matches!(&this.route, Route::Collection(open) if open.browse_id == collection.browse_id) {
+                            this.load_collection(collection.clone(), cx);
+                        }
+                        this.refresh_library_soon(cx);
+                    }
+                    Ok(_) => this.show_notice(i18n::t("YouTube Music hat die Änderung abgelehnt"), cx),
+                    Err(err) => this.show_notice(tr!("Speichern fehlgeschlagen: {err}", "Could not save it: {err}"), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn delete_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((collection, playlist_id)) = self.editable_playlist() else { return };
+        if let Some(editor) = &mut self.playlist_editor {
+            editor.busy = true;
+        }
+        let request = self.request(api::delete_playlist_request(&playlist_id), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(editor) = &mut this.playlist_editor {
+                    editor.busy = false;
+                }
+                match result {
+                    Ok(_) => {
+                        this.show_notice(tr!("Playlist „{}“ gelöscht", "Deleted playlist “{}”", collection.title), cx);
+                        this.close_playlist_editor(window, cx);
+                        let id = collection.browse_id.clone();
+                        this.deleted_playlists.insert(id.clone());
+                        this.created_playlists.retain(|c| c.browse_id != id);
+                        if let Load::Ready(list) = &this.library {
+                            let list = list.iter().filter(|c| c.browse_id != id).cloned().collect();
+                            this.library = Load::Ready(Rc::new(list));
+                        }
+                        for folder in &mut this.settings.folders {
+                            folder.playlists.retain(|p| *p != id);
+                        }
+                        this.settings.save();
+                        // Its page is gone too.
+                        if matches!(&this.route, Route::Collection(open) if open.browse_id == id) {
+                            if this.back_stack.is_empty() {
+                                this.navigate(Route::Home, cx);
+                            } else {
+                                this.go_back(cx);
+                            }
+                            this.forward_stack.retain(|r| !matches!(r, Route::Collection(c) if c.browse_id == id));
+                        }
+                        this.refresh_library_soon(cx);
+                    }
+                    Err(err) => this.show_notice(tr!("Löschen fehlgeschlagen: {err}", "Could not delete it: {err}"), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_playlist_editor(&self, editor: &PlaylistEditor, cx: &mut Context<Self>) -> AnyElement {
+        let owned = matches!(&editor.page, Load::Ready(page) if page.owned);
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(div().text_xs().text_color(p::muted()).child(label))
+                .child(Input::new(input).disabled(!owned || editor.busy))
+        };
+        let body = match &editor.page {
+            Load::Failed(err) => div().text_sm().text_color(p::muted()).child(err.clone()).into_any_element(),
+            Load::Ready(_) if !owned => div()
+                .text_sm()
+                .text_color(p::muted())
+                .child(i18n::t("Nur deine eigenen Playlists lassen sich bearbeiten oder löschen."))
+                .into_any_element(),
+            Load::Ready(_) if editor.confirm_delete => div()
+                .text_sm()
+                .line_height(rems(1.5))
+                .text_color(p::muted())
+                .child(tr!(
+                    "„{}“ wird bei YouTube Music gelöscht, auf allen Geräten. Das lässt sich nicht rückgängig machen.",
+                    "“{}” will be deleted from YouTube Music, on every device. This cannot be undone.",
+                    editor.collection.title
+                ))
+                .into_any_element(),
+            Load::Ready(_) => {
+                let privacy = |choice: api::Privacy, label: &'static str| {
+                    segment(SharedString::from(format!("privacy-{}", choice.as_str())), label, editor.privacy == choice)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(editor) = &mut this.playlist_editor {
+                                editor.privacy = choice;
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(field(i18n::t("Name"), &self.edit_name_input))
+                    .child(field(i18n::t("Beschreibung"), &self.edit_description_input))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(p::muted()).child(i18n::t("Sichtbarkeit")))
+                            .child(div().flex().child(segmented([
+                                privacy(api::Privacy::Private, i18n::t("Privat")),
+                                privacy(api::Privacy::Unlisted, i18n::t("Nicht gelistet")),
+                                privacy(api::Privacy::Public, i18n::t("Öffentlich")),
+                            ]))),
+                    )
+                    .into_any_element()
+            }
+            _ => div().flex().justify_center().py_6().child(logo_loader("editor-loader", px(28.))).into_any_element(),
+        };
+
+        let actions = if editor.confirm_delete {
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("editor-cancel-delete")
+                        .ghost()
+                        .small()
+                        .label(i18n::t("Abbrechen"))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_playlist_editor(window, cx))),
+                )
+                .child(
+                    Button::new("editor-delete")
+                        .danger()
+                        .small()
+                        .icon(Icon::new(Lucide::Trash))
+                        .label(i18n::t("Löschen"))
+                        .disabled(!owned || editor.busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.delete_playlist(window, cx))),
+                )
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("editor-ask-delete")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Lucide::Trash))
+                        .label(i18n::t("Löschen …"))
+                        .disabled(!owned || editor.busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(editor) = &mut this.playlist_editor {
+                                editor.confirm_delete = true;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("editor-cancel")
+                        .ghost()
+                        .small()
+                        .label(i18n::t("Abbrechen"))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_playlist_editor(window, cx))),
+                )
+                .child(
+                    Button::new("editor-save")
+                        .primary()
+                        .small()
+                        .label(i18n::t("Speichern"))
+                        .disabled(!owned || editor.busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.save_playlist_edit(window, cx))),
+                )
+        };
+
+        let dialog = div()
+            .id("playlist-editor")
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .w(px(440.))
+            .max_w(relative(0.9))
+            .p_5()
+            .rounded_xl()
+            .bg(p::raised())
+            .border_1()
+            .border_color(p::border_strong())
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(cover(editor.collection.thumbnail.clone(), 40., false))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p::text()).child(if editor.confirm_delete {
+                                i18n::t("Playlist löschen?")
+                            } else {
+                                i18n::t("Playlist bearbeiten")
+                            }))
+                            .child(div().text_xs().truncate().text_color(p::muted()).child(editor.collection.title.clone())),
+                    ),
+            )
+            .child(body)
+            .child(actions);
+
+        div()
+            .id("playlist-editor-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if p::is_light() { rgba(0x2a221a40) } else { rgba(0x0000008c) })
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_playlist_editor(window, cx)))
+            .child(dialog)
+            .with_animation("playlist-editor-in", Animation::new(Duration::from_millis(140)), |d, t| d.opacity(t))
+            .into_any_element()
+    }
+
+    /// Shows a playlist's new cover: on its page, if it is open, and in the sidebar.
+    fn cover_changed(&mut self, collection: Collection, cx: &mut Context<Self>) {
+        if self.route == Route::Collection(collection.clone()) {
+            self.load_collection(collection, cx);
+        }
+        self.refresh_library_soon(cx);
     }
 
     /// Checks GitHub now and then every six hours. A check asked for by hand shows its errors.
@@ -2943,6 +3515,7 @@ impl YtmApp {
         let collapsed = self.settings.sidebar_collapsed;
         let active = matches!(&self.route, Route::Collection(c) if c.browse_id == playlist.browse_id);
         let target = playlist.clone();
+        let playlist_target = playlist.clone();
         let dragged = DraggedPlaylist { browse_id: playlist.browse_id.clone(), title: playlist.title.clone() };
         let title = playlist.title.clone();
         let folders: Vec<(u64, String)> = self.settings.folders.iter().map(|f| (f.id, f.name.clone())).collect();
@@ -3016,6 +3589,16 @@ impl YtmApp {
                 let this = this.clone();
                 let browse_id = browse_id.clone();
                 let folders = folders.clone();
+                let (edit_this, delete_this) = (this.clone(), this.clone());
+                let (edit_target, delete_target) = (playlist_target.clone(), playlist_target.clone());
+                let menu = menu
+                    .item(PopupMenuItem::new(i18n::t("Bearbeiten …")).icon(Icon::new(Lucide::Pencil)).on_click(move |_, window, cx| {
+                        edit_this.update(cx, |this, cx| this.open_playlist_editor(edit_target.clone(), false, window, cx)).ok();
+                    }))
+                    .item(PopupMenuItem::new(i18n::t("Löschen …")).icon(Icon::new(Lucide::Trash)).on_click(move |_, window, cx| {
+                        delete_this.update(cx, |this, cx| this.open_playlist_editor(delete_target.clone(), true, window, cx)).ok();
+                    }))
+                    .separator();
                 menu.submenu_with_icon(Some(Icon::new(Lucide::FolderInput)), i18n::t("In Ordner verschieben"), window, cx, move |mut sub, _, _| {
                     let (t, id) = (this.clone(), browse_id.clone());
                     sub = sub.item(PopupMenuItem::new(i18n::t("Neuer Ordner …")).icon(Icon::new(Lucide::FolderPlus)).on_click(
@@ -4406,11 +4989,19 @@ impl YtmApp {
                     track_ix += 1;
                     let tracks = tracks.clone();
                     let is_current = self.current().is_some_and(|t| t.video_id == track.video_id);
-                    sized_tile(
+                    let artists = div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p::muted())
+                        .child(div().flex_none().child(format!("{} ·\u{a0}", TileKind::Song.label())))
+                        .child(div().flex_1().min_w_0().child(self.render_artist_links(&format!("tile-{key}-{ix}"), track, cx)));
+                    tile_with(
                         ElementId::NamedInteger(format!("shelf-{key}").into(), ix as u64),
                         track.thumbnail.clone(),
                         track.title.clone(),
-                        track.artists.clone(),
+                        artists.into_any_element(),
                         TileKind::Song,
                         is_current,
                         cover_size,
@@ -4466,6 +5057,8 @@ impl YtmApp {
                 .flex()
                 .gap(px(SHELF_GAP))
                 .overflow_x_scroll()
+                // The wheel's vertical turn scrolls the page, not the carousel under the mouse.
+                .restrict_scroll_to_axis()
                 .pb_2()
                 .children(self.shelf_tiles(shelf_ix, &shelf.items, fitted_cover(width), cx))
                 // Scrolled by hand, the arrows follow.
@@ -4572,6 +5165,7 @@ impl YtmApp {
             .flex()
             .gap(px(SHELF_GAP))
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .pb_2()
             .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
             .children((0..columns).map(|column| {
@@ -4697,7 +5291,7 @@ impl YtmApp {
                             .text_color(if is_current { p::accent() } else { p::text() })
                             .child(track.title.clone()),
                     )
-                    .child(div().text_xs().truncate().text_color(p::muted()).child(track.artists.clone())),
+                    .child(self.render_artist_links(&format!("cell-{shelf_ix}-{ix}"), track, cx)),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.play_list(list.clone(), ix, None, cx)))
             .context_menu(move |m, window, cx| menu(m, window, cx))
@@ -4863,12 +5457,18 @@ impl YtmApp {
             this.play_list(shuffle_tracks.clone(), start, shuffle_playlist.clone(), cx);
         });
         let count = if page.tracks.is_empty() { String::new() } else { tr!("{} Songs", "{} songs", page.tracks.len()) };
+        let header_cover = cover(page.thumbnail.clone(), 168., collection.kind == CollectionKind::Artist);
+        let header_cover = if page.owned && self.signed_in && collection.playlist_id().is_some() {
+            self.render_editable_cover(collection, header_cover, cx)
+        } else {
+            header_cover
+        };
         div()
             .flex()
             .items_end()
             .gap_6()
             .pb_6()
-            .child(cover(page.thumbnail.clone(), 168., collection.kind == CollectionKind::Artist))
+            .child(header_cover)
             .child(
                 div()
                     .flex()
@@ -4917,6 +5517,25 @@ impl YtmApp {
                                     .disabled(page.tracks.is_empty())
                                     .on_click(cx.listener(move |this, _, _, cx| this.download((*tracks).clone(), cx)))
                             })
+                            .when(page.owned && self.signed_in && collection.playlist_id().is_some(), |d| {
+                                let (edit, delete) = (collection.clone(), collection.clone());
+                                d.child(
+                                    Button::new("edit-playlist")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(Lucide::Pencil))
+                                        .label(i18n::t("Bearbeiten"))
+                                        .on_click(cx.listener(move |this, _, window, cx| this.open_playlist_editor(edit.clone(), false, window, cx))),
+                                )
+                                .child(
+                                    Button::new("delete-playlist")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(Lucide::Trash))
+                                        .tooltip(i18n::t("Playlist löschen"))
+                                        .on_click(cx.listener(move |this, _, window, cx| this.open_playlist_editor(delete.clone(), true, window, cx))),
+                                )
+                            })
                             .child({
                                 let url = collection.share_url();
                                 Button::new("share-collection")
@@ -4929,6 +5548,54 @@ impl YtmApp {
                             .child(div().ml_2().font_family(p::MONO).text_xs().text_color(p::faint()).child(count)),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// The cover of one of the account's playlists: a click picks a new picture, the
+    /// right-click menu can also go back to the one made from the songs.
+    fn render_editable_cover(&self, collection: &Collection, cover: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity().downgrade();
+        let menu_target = collection.clone();
+        let target = collection.clone();
+        div()
+            .id("edit-cover")
+            .group("edit-cover")
+            .relative()
+            .flex_none()
+            .cursor_pointer()
+            .child(cover)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded(px(6.))
+                    .bg(rgba(0x000000a0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgb(0xffffff))
+                    .invisible()
+                    .group_hover("edit-cover", |d| d.visible())
+                    .child(Icon::new(Lucide::ImagePlus).size_6())
+                    .child(i18n::t("Bild ändern")),
+            )
+            .tooltip(|window, cx| Tooltip::new(i18n::t("Eigenes Bild für die Playlist wählen")).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| this.pick_playlist_cover(target.clone(), cx)))
+            .context_menu(move |menu, _, _| {
+                let (pick, remove) = (this.clone(), this.clone());
+                let (pick_target, remove_target) = (menu_target.clone(), menu_target.clone());
+                menu.item(PopupMenuItem::new(i18n::t("Bild ändern …")).icon(Icon::new(Lucide::ImagePlus)).on_click(move |_, _, cx| {
+                    pick.update(cx, |this, cx| this.pick_playlist_cover(pick_target.clone(), cx)).ok();
+                }))
+                .item(PopupMenuItem::new(i18n::t("Eigenes Bild entfernen")).icon(Icon::new(Lucide::ImageMinus)).on_click(move |_, _, cx| {
+                    remove.update(cx, |this, cx| this.remove_playlist_cover(remove_target.clone(), cx)).ok();
+                }))
+            })
             .into_any_element()
     }
 
@@ -5365,6 +6032,110 @@ impl YtmApp {
             .into_any_element()
     }
 
+    fn render_related(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match &self.related {
+            Load::Ready(related) if related.shelves.is_empty() && related.about.is_none() => div()
+                .text_sm()
+                .text_color(p::muted())
+                .child(i18n::t("YouTube Music kennt zu diesem Song nichts Ähnliches."))
+                .into_any_element(),
+            Load::Ready(related) => {
+                let mut sections: Vec<AnyElement> = Vec::new();
+                for (shelf_ix, shelf) in related.shelves.iter().enumerate() {
+                    let key = 7000 + shelf_ix;
+                    let tracks = shelf_tracks(&shelf.items);
+                    let mut rows: Vec<AnyElement> = (0..tracks.len()).map(|ix| self.render_song_cell(key, &tracks, ix, cx)).collect();
+                    for (ix, item) in shelf.items.iter().enumerate() {
+                        let ShelfItem::Collection(collection) = item else { continue };
+                        rows.push(self.render_related_collection(key, ix, collection, cx));
+                    }
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    sections.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().px_1p5().pb_1().text_sm().font_weight(FontWeight::MEDIUM).text_color(p::text()).child(shelf.title.clone()))
+                            .children(rows)
+                            .into_any_element(),
+                    );
+                }
+                if let Some((title, text)) = &related.about {
+                    sections.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_1p5()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p::text()).child(if title.is_empty() {
+                                i18n::t("Über den Künstler").to_string()
+                            } else {
+                                title.clone()
+                            }))
+                            .child(div().text_sm().line_height(rems(1.6)).text_color(p::muted()).child(text.clone()))
+                            .into_any_element(),
+                    );
+                }
+                div().flex().flex_col().gap_6().children(sections).into_any_element()
+            }
+            Load::Failed(err) => div().text_xs().text_color(p::faint()).child(err.clone()).into_any_element(),
+            Load::Idle if self.related_browse_id.is_none() && self.current().is_some() => {
+                div().flex().justify_center().py_8().child(logo_loader("related-wait", px(32.))).into_any_element()
+            }
+            Load::Idle => div().text_sm().text_color(p::muted()).child(i18n::t("Spiel einen Song, dann steht hier Ähnliches.")).into_any_element(),
+            Load::Loading => div().flex().justify_center().py_8().child(logo_loader("related-loader", px(32.))).into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .w(px(340.))
+            .h_full()
+            .flex_none()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(52.))
+                    .px_4()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p::text())
+                    .child(i18n::t("Ähnliches")),
+            )
+            .child(div().id("related-scroll").flex_1().min_h_0().overflow_y_scrollbar().px_2().pb_6().child(body))
+    }
+
+    /// A playlist, album or artist in the "Related" panel: a compact row that opens its page.
+    fn render_related_collection(&self, key: usize, ix: usize, collection: &Collection, cx: &mut Context<Self>) -> AnyElement {
+        let kind = TileKind::of(&collection.kind);
+        let target = collection.clone();
+        div()
+            .id(ElementId::NamedInteger(format!("related-{key}").into(), ix as u64))
+            .flex()
+            .items_center()
+            .gap_3()
+            .p_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(p::hover()))
+            .child(div().flex_none().child(cover(collection.thumbnail.clone(), 46., kind == TileKind::Artist)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().truncate().text_color(p::text()).child(collection.title.clone()))
+                    .child(div().text_xs().truncate().text_color(p::muted()).child(kind_subtitle(kind, &collection.subtitle))),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Collection(target.clone()), cx)))
+            .into_any_element()
+    }
+
     fn volume_icon(&self) -> Lucide {
         match self.player.volume {
             0 => Lucide::VolumeX,
@@ -5765,6 +6536,15 @@ impl YtmApp {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Lyrics, cx))),
             )
             .child(
+                Button::new("related")
+                    .ghost()
+                    .small()
+                    .icon(toggle_icon(Lucide::Blend, self.side_panel == Some(SidePanel::Related)))
+                    .tooltip(i18n::t("Ähnliches"))
+                    .disabled(!has_track)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Related, cx))),
+            )
+            .child(
                 Button::new("queue")
                     .ghost()
                     .small()
@@ -5926,6 +6706,14 @@ impl YtmApp {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Lyrics, cx))),
                     )
                     .child(
+                        Button::new("fs-related")
+                            .ghost()
+                            .small()
+                            .icon(toggle_icon(Lucide::Blend, self.side_panel == Some(SidePanel::Related)))
+                            .tooltip(i18n::t("Ähnliches"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(SidePanel::Related, cx))),
+                    )
+                    .child(
                         Button::new("fs-queue")
                             .ghost()
                             .small()
@@ -5948,6 +6736,7 @@ impl YtmApp {
                 .child(match panel {
                     SidePanel::Queue => self.render_queue(cx).into_any_element(),
                     SidePanel::Lyrics => self.render_lyrics(cx).into_any_element(),
+                    SidePanel::Related => self.render_related(cx).into_any_element(),
                 })
         });
 
@@ -6100,6 +6889,9 @@ impl Render for YtmApp {
                         Some(SidePanel::Lyrics) => {
                             d.child(card().relative().flex_none().child(self.render_lyrics(cx)).children(card_corners()))
                         }
+                        Some(SidePanel::Related) => {
+                            d.child(card().relative().flex_none().child(self.render_related(cx)).children(card_corners()))
+                        }
                         None => d,
                     }),
             ))
@@ -6117,6 +6909,7 @@ impl Render for YtmApp {
                 )
             })
             .children(self.playlist_picker.clone().map(|track| self.render_playlist_picker(&track, cx)))
+            .children(self.playlist_editor.as_ref().map(|editor| self.render_playlist_editor(editor, cx)))
             .children(self.notice.clone().map(|notice| {
                 div()
                     .absolute()
@@ -6700,6 +7493,27 @@ fn sized_tile(
     playing: bool,
     size: f32,
 ) -> Stateful<Div> {
+    let round = kind == TileKind::Artist;
+    let subtitle = div()
+        .w_full()
+        .text_xs()
+        .truncate()
+        .when(round, |d| d.text_center())
+        .text_color(p::muted())
+        .child(kind_subtitle(kind, &subtitle));
+    tile_with(id, thumbnail, title, subtitle.into_any_element(), kind, playing, size)
+}
+
+/// A tile with a subtitle of its own making, such as clickable artists.
+fn tile_with(
+    id: ElementId,
+    thumbnail: Option<String>,
+    title: String,
+    subtitle: AnyElement,
+    kind: TileKind,
+    playing: bool,
+    size: f32,
+) -> Stateful<Div> {
     #[allow(non_snake_case)]
     let SIZE = size;
     let round = kind == TileKind::Artist;
@@ -6751,16 +7565,28 @@ fn sized_tile(
                         .text_color(if playing { p::accent() } else { p::text() })
                         .child(title),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .text_xs()
-                        .truncate()
-                        .when(round, |d| d.text_center())
-                        .text_color(p::muted())
-                        .child(kind_subtitle(kind, &subtitle)),
-                ),
+                .child(subtitle),
         )
+}
+
+/// A picture as a playlist cover, base64 for the upload: the middle square, at most
+/// 1200 px wide, as JPEG. YouTube Music shows covers square.
+fn playlist_cover_jpeg(path: &std::path::Path) -> Result<String> {
+    use anyhow::Context as _;
+    use base64::Engine as _;
+    const MAX: u32 = 1200;
+    let picture = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()
+        .context(i18n::t("Das Bild lässt sich nicht öffnen"))?;
+    let side = picture.width().min(picture.height());
+    let mut square = picture.crop_imm((picture.width() - side) / 2, (picture.height() - side) / 2, side, side);
+    if side > MAX {
+        square = square.resize_exact(MAX, MAX, image::imageops::FilterType::Lanczos3);
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&square.to_rgb8())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(jpeg))
 }
 
 fn centered(child: impl IntoElement) -> AnyElement {

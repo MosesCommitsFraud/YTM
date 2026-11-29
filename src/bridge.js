@@ -121,20 +121,28 @@
     return ctx;
   }
 
-  // Calls the same internal endpoints the website itself uses.
-  async function api(id, endpoint, body) {
-    try {
-      const headers = {
-        "Content-Type": "application/json",
+  // The headers the website signs its own requests with.
+  async function signedHeaders(extra) {
+    const headers = Object.assign(
+      {
         "X-Goog-AuthUser": String(cfg("SESSION_INDEX", 0)),
         "X-Origin": location.origin,
         "X-Youtube-Client-Name": String(cfg("INNERTUBE_CONTEXT_CLIENT_NAME", 67)),
         "X-Youtube-Client-Version": String(cfg("INNERTUBE_CLIENT_VERSION", "")),
-      };
-      const visitor = cfg("VISITOR_DATA", null);
-      if (visitor) headers["X-Goog-Visitor-Id"] = visitor;
-      const auth = await authHeader();
-      if (auth) headers["Authorization"] = auth;
+      },
+      extra,
+    );
+    const visitor = cfg("VISITOR_DATA", null);
+    if (visitor) headers["X-Goog-Visitor-Id"] = visitor;
+    const auth = await authHeader();
+    if (auth) headers["Authorization"] = auth;
+    return headers;
+  }
+
+  // Calls the same internal endpoints the website itself uses.
+  async function api(id, endpoint, body) {
+    try {
+      const headers = await signedHeaders({ "Content-Type": "application/json" });
 
       const join = endpoint.includes("?") ? "&" : "?";
       const res = await fetch(`/youtubei/v1/${endpoint}${join}prettyPrint=false`, {
@@ -144,6 +152,45 @@
         body: JSON.stringify(Object.assign({ context: context() }, body)),
       });
       post({ type: "api", id, ok: res.ok, status: res.status, body: await res.text() });
+    } catch (err) {
+      post({ type: "api", id, ok: false, status: 0, body: String(err) });
+    }
+  }
+
+  // Uploads a picture (base64 JPEG) the way the website's cover editor does: a resumable
+  // upload in two steps. Answers like `api`, with the upload's JSON (its encryptedBlobId).
+  async function uploadImage(id, path, base64) {
+    try {
+      const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+      const start = await fetch(path, {
+        method: "POST",
+        credentials: "include",
+        headers: await signedHeaders({
+          "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+          "X-Goog-Upload-Command": "start",
+          "X-Goog-Upload-Protocol": "resumable",
+          "X-Goog-Upload-Header-Content-Length": String(bytes.length),
+        }),
+        body: "",
+      });
+      let target = start.headers.get("X-Goog-Upload-URL");
+      const uploadId = start.headers.get("X-GUploader-UploadID");
+      if (!target && uploadId) target = `${path}?upload_id=${encodeURIComponent(uploadId)}&upload_protocol=resumable`;
+      if (!start.ok || !target) {
+        post({ type: "api", id, ok: false, status: start.status, body: (await start.text()) || "no upload address" });
+        return;
+      }
+      const done = await fetch(target, {
+        method: "POST",
+        credentials: "include",
+        headers: await signedHeaders({
+          "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+          "X-Goog-Upload-Command": "upload, finalize",
+          "X-Goog-Upload-Offset": "0",
+        }),
+        body: bytes,
+      });
+      post({ type: "api", id, ok: done.ok, status: done.status, body: await done.text() });
     } catch (err) {
       post({ type: "api", id, ok: false, status: 0, body: String(err) });
     }
@@ -386,7 +433,7 @@
     if (video()) video().muted = muted;
   }
 
-  window.__ytm = { api, play, toggle, setPaused, seek, setVolume, setMuted, debug };
+  window.__ytm = { api, uploadImage, play, toggle, setPaused, seek, setVolume, setMuted, debug };
 
   // Keep the page from asking "Video paused. Continue watching?" while it is hidden.
   setInterval(() => {

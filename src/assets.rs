@@ -43,6 +43,12 @@ gpui_kit::assets::icon_assets!(
         Pencil,
         Trash,
         Plus,
+        Blend,
+        ImagePlus,
+        ImageMinus,
+        Lock,
+        Globe,
+        EyeOff,
     ]
 );
 
