@@ -1,7 +1,7 @@
 """Exportiert das gewählte App-Icon (Runde 4, S2) und seine dunkle Variante (Runde 5, D1).
 
 Ab 48 px das volle Icon, bei 32 px und kleiner die Kleinform. Schreibt je Variante nach
-crates/ytm/resources/: zwei SVGs, PNGs je Größe und eine .ico mit allen Größen (PNG-kodiert).
+resources/: zwei SVGs, PNGs je Größe und eine .ico mit allen Größen (PNG-kodiert).
 Die Exe bettet nur das helle app-icon.ico ein (siehe resources/app.rc).
 
     python design/app-icon/export_final.py
@@ -19,7 +19,7 @@ from build_round1 import DARK, PAPER
 from build_round4 import MAIN, SMALL
 
 HERE = Path(__file__).parent
-OUT = HERE.parents[1] / "crates" / "ytm" / "resources"
+OUT = HERE.parents[1] / "resources"
 
 SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 SMALL_MAX = 32

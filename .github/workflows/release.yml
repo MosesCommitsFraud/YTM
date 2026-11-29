@@ -1,5 +1,5 @@
 # Builds the native app and publishes it as a GitHub release.
-# Push a tag such as v2.0.0-alpha.2 (matching crates/ytm/Cargo.toml) to run it.
+# Push a tag such as v2.0.0-alpha.2 (matching the version in Cargo.toml) to run it.
 # The in-app updater looks for the ytm-windows-x64.zip asset this uploads.
 name: Release
 
@@ -20,7 +20,7 @@ jobs:
       - name: Check that the tag matches the crate version
         shell: pwsh
         run: |
-          $version = (Select-String -Path crates/ytm/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ("v$version" -ne "${{ github.ref_name }}") {
             Write-Error "Tag ${{ github.ref_name }} does not match crate version $version"
             exit 1

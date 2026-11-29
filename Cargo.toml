@@ -1,10 +1,39 @@
-[workspace]
-members = ["crates/ytm"]
-resolver = "2"
-
-[workspace.package]
+[package]
+name = "ytm"
+version = "2.0.0-alpha.1"
 edition = "2024"
 license = "MIT"
 
+[dependencies]
+gpui-kit = "0.11.0"
+gpui-webview = "0.11.0"
+reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.14" }
+wry = { package = "lb-wry", version = "0.53.3" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+futures = "0.3"
+dirs = "6"
+fastrand = "2"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+raw-window-handle = "0.6"
+semver = "1"
+discord-rich-presence = "1.1"
+resvg = { version = "0.45", default-features = false }
+self-replace = "1.5"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# Blurs the cover behind the main content (gpui already builds this version).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Registry", "UI_Notifications", "Data_Xml_Dom"] }
+
+# Dependencies are built optimized even in debug builds: GPUI and the image decoders are
+# far too slow unoptimized, and the app's own code still compiles fast.
 [profile.dev.package."*"]
 opt-level = 2
