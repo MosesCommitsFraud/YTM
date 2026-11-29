@@ -89,8 +89,8 @@ The [release workflow](../../.github/workflows/release.yml) builds `ytm.exe`, up
 find the release within six hours (or at their next start), download it, replace their
 executable and offer a restart.
 
-The app icon's sources and the scripts that export it into [`resources/`](resources) are in
-[`design/app-icon`](design/app-icon).
+The app icon is drawn in code: [`design/app-icon/export_final.py`](design/app-icon/export_final.py)
+renders it (with headless Chrome) into [`resources/`](resources).
 
 ## License
 

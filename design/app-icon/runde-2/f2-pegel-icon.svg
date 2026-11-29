@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img">
-  <title>YTM – Pegel (App-Icon)</title>
-  <defs><clipPath id="t"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath></defs>
-  <g clip-path="url(#t)">
-    <rect x="8" y="8" width="240" height="240" fill="#f6efe2"/>
-    <path d="M76 184 L76 126.0" stroke="#3e63dd" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M110 184 L110 86.0" stroke="#3e63dd" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M144 184 L144 110.0" stroke="#3e63dd" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M178 184 L178 144.0" stroke="#3e63dd" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M76 184 L76 137.6" stroke="#e5484d" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M110 184 L110 105.6" stroke="#e5484d" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M144 184 L144 124.8" stroke="#e5484d" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M178 184 L178 152.0" stroke="#e5484d" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M76 184 L76 149.2" stroke="#f5a524" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M110 184 L110 125.2" stroke="#f5a524" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M144 184 L144 139.6" stroke="#f5a524" stroke-width="16" stroke-linecap="round" fill="none"/><path d="M178 184 L178 160.0" stroke="#f5a524" stroke-width="16" stroke-linecap="round" fill="none"/>
-  </g>
-</svg>

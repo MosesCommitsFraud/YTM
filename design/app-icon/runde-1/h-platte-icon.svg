@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img">
-  <title>YTM – Schallplatte (App-Icon)</title>
-  <defs><clipPath id="t"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath></defs>
-  <g clip-path="url(#t)">
-    <rect x="8" y="8" width="240" height="240" fill="#f6efe2"/>
-    <g transform="translate(-7 -7)"><circle cx="128" cy="128" r="62" fill="none" stroke="#3e63dd" stroke-width="11"/><path d="M128 96 A32 32 0 0 1 160 128" fill="none" stroke="#3e63dd" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="128" cy="128" r="11" fill="#3e63dd"/></g><g transform="translate(0 0)"><circle cx="128" cy="128" r="62" fill="none" stroke="#e5484d" stroke-width="11"/><path d="M128 96 A32 32 0 0 1 160 128" fill="none" stroke="#e5484d" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="128" cy="128" r="11" fill="#e5484d"/></g><g transform="translate(7 7)"><circle cx="128" cy="128" r="62" fill="none" stroke="#f5a524" stroke-width="11"/><path d="M128 96 A32 32 0 0 1 160 128" fill="none" stroke="#f5a524" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="128" cy="128" r="11" fill="#f5a524"/></g>
-  </g>
-</svg>

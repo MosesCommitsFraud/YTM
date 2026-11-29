@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img">
-  <title>YTM – Noten (App-Icon)</title>
-  <defs><clipPath id="t"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath></defs>
-  <g clip-path="url(#t)">
-    <rect x="8" y="8" width="240" height="240" fill="#f6efe2"/>
-    <g transform="translate(-7 -7)"><path d="M106 168 L106 86 L170 72 L170 154" fill="none" stroke="#3e63dd" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="90" cy="170" rx="18" ry="14" transform="rotate(-20 90 170)" fill="#3e63dd"/><ellipse cx="154" cy="156" rx="18" ry="14" transform="rotate(-20 154 156)" fill="#3e63dd"/></g><g transform="translate(0 0)"><path d="M106 168 L106 86 L170 72 L170 154" fill="none" stroke="#e5484d" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="90" cy="170" rx="18" ry="14" transform="rotate(-20 90 170)" fill="#e5484d"/><ellipse cx="154" cy="156" rx="18" ry="14" transform="rotate(-20 154 156)" fill="#e5484d"/></g><g transform="translate(7 7)"><path d="M106 168 L106 86 L170 72 L170 154" fill="none" stroke="#f5a524" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="90" cy="170" rx="18" ry="14" transform="rotate(-20 90 170)" fill="#f5a524"/><ellipse cx="154" cy="156" rx="18" ry="14" transform="rotate(-20 154 156)" fill="#f5a524"/></g>
-  </g>
-</svg>

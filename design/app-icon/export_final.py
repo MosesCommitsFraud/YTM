@@ -1,4 +1,4 @@
-"""Exportiert das gewählte App-Icon (Runde 4, S2) und seine dunkle Variante (Runde 5, D1).
+"""Exportiert das App-Icon und seine dunkle Variante.
 
 Ab 48 px das volle Icon, bei 32 px und kleiner die Kleinform. Schreibt je Variante nach
 resources/: zwei SVGs, PNGs je Größe und eine .ico mit allen Größen (PNG-kodiert).
@@ -15,8 +15,36 @@ from pathlib import Path
 
 from PIL import Image
 
-from build_round1 import DARK, PAPER
-from build_round4 import MAIN, SMALL
+# The icon's tile colors and its three pens, back to front: blue, red, amber.
+PAPER = "#f6efe2"
+DARK = "#19191c"
+PENS = ("#3e63dd", "#e5484d", "#f5a524")
+
+
+def bar(x: float, y1: float, y2: float, w: float) -> str:
+    """One bar with round caps, in the pen color `{c}` that `shifted` fills in."""
+    return (
+        f'<path d="M{x} {y1} L{x} {y2}" fill="none" stroke="{{c}}" stroke-width="{w}" '
+        f'stroke-linecap="round" stroke-linejoin="round"/>'
+    )
+
+
+def centered(bars, w: float) -> str:
+    """Bars of half-length h at x, centered on the tile's middle line."""
+    return "".join(bar(x, 128 - h, 128 + h, w) for x, h in bars)
+
+
+def shifted(body: str, dx: float, dy: float) -> str:
+    """Each pen drawn once more, shifted by (dx, dy): blue at the back, amber in front."""
+    return "".join(
+        f'<g transform="translate({(i - 1) * dx} {(i - 1) * dy})">{body.format(c=c)}</g>'
+        for i, c in enumerate(PENS)
+    )
+
+
+# The chosen icon (round 4, S2): five uneven bars; from 32 px down, three thicker ones.
+MAIN = shifted(centered(((68, 22), (98, 50), (128, 32), (158, 58), (188, 16)), 13), 5.5, 5.5)
+SMALL = shifted(centered(((84, 40), (128, 60), (172, 26)), 20), 7, 7)
 
 HERE = Path(__file__).parent
 OUT = HERE.parents[1] / "resources"
