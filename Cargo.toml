@@ -1,6 +1,6 @@
 [package]
 name = "ytm"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 license = "MIT"
 description = "A YouTube Music desktop app with a native interface"
