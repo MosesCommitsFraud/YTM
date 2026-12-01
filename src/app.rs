@@ -467,6 +467,8 @@ pub struct YtmApp {
     signing_out: bool,
     /// The song the app last told the page to play, and when.
     play_requested: Option<(String, std::time::Instant)>,
+    /// Paused while the requested song was still loading: keep it paused once it arrives.
+    pause_on_load: bool,
     /// A song the page started on its own, while the app looks up its details.
     adopting: Option<String>,
 
@@ -689,6 +691,7 @@ impl YtmApp {
             resume_at: None,
             signing_out: false,
             play_requested: None,
+            pause_on_load: false,
             adopting: None,
             synced: Load::Idle,
             synced_line: None,
@@ -1229,6 +1232,13 @@ impl YtmApp {
                     self.bridge.update(cx, |b, cx| b.seek(target, cx));
                 }
                 self.player = state.clone();
+                // Paused while it loaded: the page starts the song anyway, so stop it again.
+                if self.pause_on_load && self.song_loaded() && !state.ad {
+                    if !state.paused {
+                        self.bridge.update(cx, |b, cx| b.set_paused(true, cx));
+                    }
+                    self.player.paused = true;
+                }
                 // A song the page loaded gaplessly reports only what it has buffered so far.
                 if let Some(listed) = self
                     .current()
@@ -2091,6 +2101,7 @@ impl YtmApp {
         self.save_session();
         if load {
             self.player.time = 0.;
+            self.pause_on_load = false;
             self.play_requested = Some((track.video_id.clone(), std::time::Instant::now()));
             self.bridge.update(cx, |b, cx| b.play(&track.video_id, playlist_id.as_deref(), cx));
         }
@@ -3367,11 +3378,22 @@ impl YtmApp {
         }
         // During an ad the page reports the ad's video, which is not "another song".
         if !self.song_loaded() && !self.player.ad {
+            let current = self.current().map(|t| t.video_id.clone());
+            let loading = self.play_requested.as_ref().is_some_and(|(id, _)| Some(id) == current.as_ref());
+            if loading && !self.pause_on_load {
+                // The requested song is still on its way: pause instead of starting it over.
+                self.pause_on_load = true;
+                self.player.paused = true;
+                self.bridge.update(cx, |b, cx| b.set_paused(true, cx));
+                cx.notify();
+                return;
+            }
             // The page holds no song or another one (restored session, or it changed while
             // paused): load the app's song instead of resuming whatever the page has.
             self.play_current(cx);
             return;
         }
+        self.pause_on_load = false;
         self.player.paused = !self.player.paused;
         self.bridge.update(cx, |b, cx| b.toggle(cx));
         cx.notify();

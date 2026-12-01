@@ -408,6 +408,10 @@ impl Bridge {
         self.command(None, "window.__ytm && window.__ytm.toggle();".into(), cx);
     }
 
+    pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        self.command(None, format!("window.__ytm && window.__ytm.setPaused({paused});"), cx);
+    }
+
     pub fn seek(&mut self, seconds: f64, cx: &mut Context<Self>) {
         self.command(None, format!("window.__ytm && window.__ytm.seek({seconds});"), cx);
     }

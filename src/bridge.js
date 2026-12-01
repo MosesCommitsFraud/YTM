@@ -302,6 +302,10 @@
     }
     applyVolume();
     v.addEventListener("pause", reportDialog);
+    // Paused while the song loaded: the player starts it anyway once it arrives.
+    v.addEventListener("play", () => {
+      if (holdPaused && !isAd()) v.pause();
+    });
     v.addEventListener("ended", () => {
       sendState(true);
       // The end of an ad is not the end of the song.
@@ -316,12 +320,16 @@
   }
 
   let playToken = 0;
+  // The user paused while a song was loading: keep it paused until they press play.
+  let holdPaused = false;
   function play(videoId, playlistId) {
+    holdPaused = false;
     const p = player();
     if (p && typeof p.loadVideoById === "function") {
       const token = ++playToken;
       p.loadVideoById(videoId);
       setTimeout(() => {
+        if (holdPaused) return;
         try {
           p.playVideo();
         } catch (_) {}
@@ -335,7 +343,7 @@
           current = p.getVideoData().video_id;
           state = p.getPlayerState();
         } catch (_) {}
-        if (current !== videoId || (state !== 1 && state !== 3 && !isAd())) {
+        if (current !== videoId || (state !== 1 && state !== 3 && !isAd() && !holdPaused)) {
           openWatchPage(videoId, playlistId);
         }
       }, 4000);
@@ -346,6 +354,7 @@
   }
 
   function toggle() {
+    holdPaused = false;
     const v = video();
     if (!v) return;
     if (v.paused) v.play();
@@ -353,6 +362,7 @@
   }
 
   function setPaused(paused) {
+    holdPaused = paused;
     const v = video();
     if (!v) return;
     if (paused) v.pause();
