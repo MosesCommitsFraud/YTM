@@ -4,6 +4,7 @@
 mod api;
 mod app;
 mod assets;
+mod audio_session;
 mod backdrop;
 mod bridge;
 mod discord;
@@ -88,6 +89,8 @@ fn main() {
 
     // Before any window: notifications and the media overlay show the app as "YTM".
     system::register_app_id();
+    // Other apps list the music as "msedgewebview2.exe" unless its sound is named.
+    audio_session::start();
 
     gpui_kit::application()
         .with_assets(assets::AppAssets)
