@@ -1884,6 +1884,15 @@ impl YtmApp {
 
     // ---- playback --------------------------------------------------------
 
+    /// Whether `video_id` is the song in the player, and whether it plays.
+    fn tile_state(&self, video_id: &str) -> TileState {
+        match self.current() {
+            Some(track) if track.video_id == video_id && self.player.paused => TileState::Paused,
+            Some(track) if track.video_id == video_id => TileState::Playing,
+            _ => TileState::Idle,
+        }
+    }
+
     fn current(&self) -> Option<&Track> {
         self.queue.get(self.queue_index?)
     }
@@ -5020,7 +5029,7 @@ impl YtmApp {
                     let index = track_ix;
                     track_ix += 1;
                     let tracks = tracks.clone();
-                    let is_current = self.current().is_some_and(|t| t.video_id == track.video_id);
+                    let state = self.tile_state(&track.video_id);
                     let artists = div()
                         .flex()
                         .w_full()
@@ -5035,12 +5044,15 @@ impl YtmApp {
                         track.title.clone(),
                         artists.into_any_element(),
                         TileKind::Song,
-                        is_current,
+                        state,
                         cover_size,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let track = tracks[index].clone();
-                        if tracks.len() > 1 {
+                        // The song in the player pauses and resumes here instead of starting over.
+                        if this.tile_state(&track.video_id) != TileState::Idle {
+                            this.toggle(cx);
+                        } else if tracks.len() > 1 {
                             this.play_list(tracks.clone(), index, None, cx);
                         } else {
                             this.play_radio(track, cx);
@@ -5060,7 +5072,7 @@ impl YtmApp {
                         collection.title.clone(),
                         collection.subtitle.clone(),
                         TileKind::of(&collection.kind),
-                        false,
+                        TileState::Idle,
                         cover_size,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Collection(target.clone()), cx)))
@@ -5270,16 +5282,20 @@ impl YtmApp {
 
     fn render_song_cell(&self, shelf_ix: usize, tracks: &Rc<Vec<Track>>, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let track = &tracks[ix];
-        let is_current = self.current().is_some_and(|t| t.video_id == track.video_id);
+        let state = self.tile_state(&track.video_id);
+        let is_current = state != TileState::Idle;
         let menu = self.track_menu(track, None, cx);
         let list = tracks.clone();
+        let video_id = track.video_id.clone();
         div()
             .id(ElementId::NamedInteger(format!("song-cell-{shelf_ix}").into(), ix as u64))
             .group("song-cell")
             .flex()
             .items_center()
             .gap_3()
-            .p_1p5()
+            // The same inset as the shelf's title, so the covers line up under it.
+            .px_2()
+            .py_1p5()
             .rounded_md()
             .cursor_pointer()
             .when(is_current, |d| d.bg(p::active()))
@@ -5300,12 +5316,38 @@ impl YtmApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            // The playing song keeps its mark; the others show play on hover.
+                            // The playing song keeps its mark, which gives way to pause on hover;
+                            // the others show play on hover.
                             .when(!is_current, |d| d.invisible().group_hover("song-cell", |d| d.visible()))
                             .child(if is_current {
-                                playing_bars(!self.player.paused, 16.).into_any_element()
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_full()
+                                    .child(div().group_hover("song-cell", |d| d.invisible()).child(playing_bars(state == TileState::Playing, 16.)))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .invisible()
+                                            .group_hover("song-cell", |d| d.visible())
+                                            .child(
+                                                Icon::empty()
+                                                    .path(if state == TileState::Playing { "app/pause.svg" } else { "app/play.svg" })
+                                                    .size_4()
+                                                    .text_color(rgb(0xffffff)),
+                                            ),
+                                    )
+                                    .into_any_element()
                             } else {
-                                Icon::new(IconName::Play).size_4().text_color(rgb(0xffffff)).into_any_element()
+                                Icon::empty().path("app/play.svg").size_4().text_color(rgb(0xffffff)).into_any_element()
                             }),
                     ),
             )
@@ -5325,7 +5367,13 @@ impl YtmApp {
                     )
                     .child(self.render_artist_links(&format!("cell-{shelf_ix}-{ix}"), track, cx)),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.play_list(list.clone(), ix, None, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.tile_state(&video_id) != TileState::Idle {
+                    this.toggle(cx);
+                } else {
+                    this.play_list(list.clone(), ix, None, cx);
+                }
+            }))
             .context_menu(move |m, window, cx| menu(m, window, cx))
             .into_any_element()
     }
@@ -5355,7 +5403,7 @@ impl YtmApp {
                                         c.title.clone(),
                                         c.subtitle.clone(),
                                         TileKind::of(&c.kind),
-                                        false,
+                                        TileState::Idle,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Collection(target.clone()), cx)))
                                 })),
@@ -5402,7 +5450,7 @@ impl YtmApp {
                             c.title.clone(),
                             c.subtitle.clone(),
                             TileKind::Playlist,
-                            false,
+                            TileState::Idle,
                             tile_width - TILE_PADDING,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Collection(target.clone()), cx)))
@@ -7039,6 +7087,11 @@ const CARD_RADIUS: f32 = 12.;
 /// each a little behind the one before. Paused, they lie flat as four short stubs, so the
 /// sign never freezes in some random pose.
 fn playing_bars(playing: bool, height: f32) -> AnyElement {
+    playing_bars_in(playing, height, p::accent())
+}
+
+/// The playing sign in another color, for where it sits on the accent.
+fn playing_bars_in(playing: bool, height: f32, color: Rgba) -> AnyElement {
     let bar_width = (height / 6.).max(2.);
     div()
         .flex()
@@ -7046,7 +7099,7 @@ fn playing_bars(playing: bool, height: f32) -> AnyElement {
         .gap(px(bar_width * 0.6))
         .h(px(height))
         .children((0..4).map(|ix| {
-            let bar = div().w(px(bar_width)).rounded(px(bar_width / 2.)).bg(p::accent());
+            let bar = div().w(px(bar_width)).rounded(px(bar_width / 2.)).bg(color);
             if !playing {
                 return bar.h(px(bar_width)).opacity(0.7).into_any_element();
             }
@@ -7484,10 +7537,18 @@ fn kind_subtitle(kind: TileKind, subtitle: &str) -> String {
     if says_kind { subtitle } else { format!("{} · {subtitle}", kind.label()) }
 }
 
+/// Whether a tile's song is the one in the player, and whether it plays.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileState {
+    Idle,
+    Paused,
+    Playing,
+}
+
 /// A card on a shelf. Artists are round and centered; songs show a play button on hover;
 /// albums and playlists are square. The subtitle starts with what it is.
-fn tile(id: ElementId, thumbnail: Option<String>, title: String, subtitle: String, kind: TileKind, playing: bool) -> Stateful<Div> {
-    sized_tile(id, thumbnail, title, subtitle, kind, playing, TILE_COVER)
+fn tile(id: ElementId, thumbnail: Option<String>, title: String, subtitle: String, kind: TileKind, state: TileState) -> Stateful<Div> {
+    sized_tile(id, thumbnail, title, subtitle, kind, state, TILE_COVER)
 }
 
 /// The cover of a tile at its usual size.
@@ -7522,7 +7583,7 @@ fn sized_tile(
     title: String,
     subtitle: String,
     kind: TileKind,
-    playing: bool,
+    state: TileState,
     size: f32,
 ) -> Stateful<Div> {
     let round = kind == TileKind::Artist;
@@ -7533,7 +7594,7 @@ fn sized_tile(
         .when(round, |d| d.text_center())
         .text_color(p::muted())
         .child(kind_subtitle(kind, &subtitle));
-    tile_with(id, thumbnail, title, subtitle.into_any_element(), kind, playing, size)
+    tile_with(id, thumbnail, title, subtitle.into_any_element(), kind, state, size)
 }
 
 /// A tile with a subtitle of its own making, such as clickable artists.
@@ -7543,14 +7604,16 @@ fn tile_with(
     title: String,
     subtitle: AnyElement,
     kind: TileKind,
-    playing: bool,
+    state: TileState,
     size: f32,
 ) -> Stateful<Div> {
     #[allow(non_snake_case)]
     let SIZE = size;
     let round = kind == TileKind::Artist;
+    // Songs show play on hover. The song in the player keeps its button, with the playing
+    // sign in it; on hover the sign gives way to pause (or play, while paused).
     let overlay = (kind == TileKind::Song).then(|| {
-        div()
+        let button = div()
             .absolute()
             .right(px(8.))
             .bottom(px(8.))
@@ -7560,10 +7623,33 @@ fn tile_with(
             .shadow_md()
             .flex()
             .items_center()
-            .justify_center()
-            .invisible()
-            .group_hover("tile", |d| d.visible())
-            .child(Icon::new(IconName::Play).size_4().text_color(p::frame()))
+            .justify_center();
+        if state == TileState::Idle {
+            return button
+                .invisible()
+                .group_hover("tile", |d| d.visible())
+                .child(Icon::empty().path("app/play.svg").size_4().text_color(p::frame()));
+        }
+        button
+            .child(div().group_hover("tile", |d| d.invisible()).child(playing_bars_in(state == TileState::Playing, 14., p::frame())))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .invisible()
+                    .group_hover("tile", |d| d.visible())
+                    .child(
+                        Icon::empty()
+                            .path(if state == TileState::Playing { "app/pause.svg" } else { "app/play.svg" })
+                            .size_4()
+                            .text_color(p::frame()),
+                    ),
+            )
     });
     div()
         .id(id)
@@ -7594,7 +7680,7 @@ fn tile_with(
                         .font_weight(FontWeight::MEDIUM)
                         .truncate()
                         .when(round, |d| d.text_center())
-                        .text_color(if playing { p::accent() } else { p::text() })
+                        .text_color(if state == TileState::Idle { p::text() } else { p::accent() })
                         .child(title),
                 )
                 .child(subtitle),
