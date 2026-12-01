@@ -14,7 +14,7 @@ use gpui_kit::component::{Theme, scroll::ScrollbarMode};
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
+    input::{Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
     scroll::{ScrollableElement as _, Scrollbar},
@@ -362,6 +362,8 @@ pub struct YtmApp {
     search_input: Entity<InputState>,
     suggestions: Vec<String>,
     show_suggestions: bool,
+    /// The suggestion picked with the arrow keys; Enter searches for it.
+    suggestion_ix: Option<usize>,
 
     queue: Rc<Vec<Track>>,
     queue_index: Option<usize>,
@@ -637,6 +639,7 @@ impl YtmApp {
             search_input,
             suggestions: Vec::new(),
             show_suggestions: false,
+            suggestion_ix: None,
             queue: Rc::new(Vec::new()),
             queue_index: None,
             queue_source: QueueSource::Radio,
@@ -1839,6 +1842,7 @@ impl YtmApp {
         match event {
             InputEvent::Change => {
                 let query = input.read(cx).value().trim().to_string();
+                self.suggestion_ix = None;
                 if query.is_empty() {
                     self.suggestions.clear();
                     self._suggest_task = Task::ready(());
@@ -1854,6 +1858,7 @@ impl YtmApp {
                     let Ok(value) = request.await else { return };
                     this.update(cx, |this, cx| {
                         this.suggestions = api::parse_suggestions(&value);
+                        this.suggestion_ix = None;
                         cx.notify();
                     })
                     .ok();
@@ -1878,8 +1883,32 @@ impl YtmApp {
         self.search_input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
         self.suggestions.clear();
         self.show_suggestions = false;
+        self.suggestion_ix = None;
         window.focus(&self.focus_handle, cx);
         self.navigate(Route::Search(text), cx);
+    }
+
+    /// Moves the arrow-key pick through the suggestions. Down from the last and up from
+    /// the first lead back to the typed text. Returns whether the list took the key.
+    fn step_suggestion(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        let count = self.suggestions.len();
+        if count == 0 {
+            return false;
+        }
+        self.suggestion_ix = if !self.show_suggestions {
+            // Closed with Escape: the arrow opens it again.
+            None
+        } else {
+            match (self.suggestion_ix, down) {
+                (None, true) => Some(0),
+                (None, false) => Some(count - 1),
+                (Some(ix), true) => (ix + 1 < count).then_some(ix + 1),
+                (Some(ix), false) => ix.checked_sub(1),
+            }
+        };
+        self.show_suggestions = true;
+        cx.notify();
+        true
     }
 
     // ---- playback --------------------------------------------------------
@@ -2023,6 +2052,7 @@ impl YtmApp {
             "escape" if typing => {
                 window.focus(&self.focus_handle, cx);
                 self.show_suggestions = false;
+                self.suggestion_ix = None;
             }
             "escape" if self.fullscreen => self.fullscreen = false,
             _ => return,
@@ -4086,6 +4116,7 @@ impl YtmApp {
                     .shadow_lg()
                     .children(self.suggestions.iter().enumerate().map(|(ix, text)| {
                         let value = text.clone();
+                        let picked = self.suggestion_ix == Some(ix);
                         div()
                             .id(("suggestion", ix))
                             .flex()
@@ -4097,6 +4128,7 @@ impl YtmApp {
                             .text_sm()
                             .text_color(p::text())
                             .cursor_pointer()
+                            .when(picked, |d| d.bg(p::hover()))
                             .hover(|d| d.bg(p::hover()))
                             .child(Icon::new(IconName::Search).size_3p5().text_color(p::faint()))
                             .child(div().flex_1().min_w_0().truncate().child(text.clone()))
@@ -4104,6 +4136,7 @@ impl YtmApp {
                     }))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.show_suggestions = false;
+                        this.suggestion_ix = None;
                         cx.notify();
                     })),
             )
@@ -4155,6 +4188,25 @@ impl YtmApp {
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.search_input.update(cx, |state, cx| state.focus(window, cx));
+                    }))
+                    // Up, Down and Enter reach the suggestions before the input, which would
+                    // only move its cursor.
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                        if this.step_suggestion(true, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                        if this.step_suggestion(false, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                        let picked = this.suggestion_ix.filter(|_| this.show_suggestions).and_then(|ix| this.suggestions.get(ix).cloned());
+                        if let Some(text) = picked {
+                            cx.stop_propagation();
+                            this.pick_suggestion(text, window, cx);
+                        }
                     })),
             )
             .children(suggestions);
