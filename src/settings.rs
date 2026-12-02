@@ -91,6 +91,10 @@ pub struct Settings {
     pub theme: usize,
     /// Folders the user sorts playlists into. YouTube Music has none, so they live here.
     pub folders: Vec<PlaylistFolder>,
+    /// Playlists pinned on top of the sidebar, in this order (browse ids).
+    pub pinned_playlists: Vec<String>,
+    /// The order the user gave the sidebar's other playlists; ones not in it come first.
+    pub playlist_order: Vec<String>,
     /// A Windows notification when a new song starts while the app is in the background.
     pub notifications: bool,
     /// Volume on a cubic curve, so each step of the slider sounds alike; on by default.
@@ -139,6 +143,8 @@ impl Default for Settings {
             ambient_light: false,
             theme: 0,
             folders: Vec::new(),
+            pinned_playlists: Vec::new(),
+            playlist_order: Vec::new(),
             notifications: true,
             exponential_volume: true,
             volume_curve: true,

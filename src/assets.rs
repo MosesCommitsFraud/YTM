@@ -49,6 +49,10 @@ gpui_kit::assets::icon_assets!(
         Lock,
         Globe,
         EyeOff,
+        Pin,
+        PinOff,
+        ArrowUp,
+        ArrowDown,
     ]
 );
 

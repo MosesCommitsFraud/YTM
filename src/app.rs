@@ -1685,9 +1685,103 @@ impl YtmApp {
         for f in &mut self.settings.folders {
             f.playlists.retain(|p| *p != playlist);
         }
+        if folder.is_some() {
+            self.settings.pinned_playlists.retain(|p| *p != playlist);
+        }
         if let Some(f) = folder.and_then(|id| self.settings.folders.iter_mut().find(|f| f.id == id)) {
             f.playlists.push(playlist);
             f.open = true;
+        }
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// The sidebar's playlists outside folders and pins, in the user's order: playlists the
+    /// order does not know yet (new ones) first, as the library lists them.
+    fn loose_playlists<'a>(&self, list: &'a [Collection]) -> Vec<&'a Collection> {
+        let s = &self.settings;
+        let mut loose: Vec<&Collection> = list
+            .iter()
+            .filter(|c| c.browse_id != api::LIKED_SONGS_ID)
+            .filter(|c| !s.pinned_playlists.contains(&c.browse_id))
+            .filter(|c| !s.folders.iter().any(|f| f.playlists.contains(&c.browse_id)))
+            .collect();
+        let rank = |c: &&Collection| s.playlist_order.iter().position(|id| *id == c.browse_id).map_or(-1, |i| i as i64);
+        loose.sort_by_key(rank);
+        loose
+    }
+
+    /// Where a playlist sits in the sidebar, as the list of ids it is ordered in.
+    fn playlist_group(&mut self, browse_id: &str) -> &mut Vec<String> {
+        if self.settings.pinned_playlists.iter().any(|p| p == browse_id) {
+            return &mut self.settings.pinned_playlists;
+        }
+        if let Some(ix) = self.settings.folders.iter().position(|f| f.playlists.iter().any(|p| p == browse_id)) {
+            return &mut self.settings.folders[ix].playlists;
+        }
+        // Loose: write down the order as it shows now, so moving one keeps the others' places.
+        if let Load::Ready(list) = &self.library {
+            let shown: Vec<String> = self.loose_playlists(list).iter().map(|c| c.browse_id.clone()).collect();
+            self.settings.playlist_order = shown;
+        }
+        &mut self.settings.playlist_order
+    }
+
+    /// Whether a playlist is the first and the last of its part of the sidebar.
+    fn playlist_edges(&self, browse_id: &str) -> (bool, bool) {
+        let s = &self.settings;
+        let ids: Vec<&str> = if s.pinned_playlists.iter().any(|p| p == browse_id) {
+            s.pinned_playlists.iter().map(String::as_str).collect()
+        } else if let Some(f) = s.folders.iter().find(|f| f.playlists.iter().any(|p| p == browse_id)) {
+            f.playlists.iter().map(String::as_str).collect()
+        } else if let Load::Ready(list) = &self.library {
+            self.loose_playlists(list).iter().map(|c| c.browse_id.as_str()).collect()
+        } else {
+            Vec::new()
+        };
+        (ids.first() == Some(&browse_id), ids.last() == Some(&browse_id))
+    }
+
+    /// Moves a playlist one place up (`-1`) or down (`1`) within its part of the sidebar.
+    fn shift_playlist(&mut self, browse_id: String, delta: isize, cx: &mut Context<Self>) {
+        let group = self.playlist_group(&browse_id);
+        let Some(from) = group.iter().position(|p| *p == browse_id) else { return };
+        let to = from as isize + delta;
+        if to < 0 || to as usize >= group.len() {
+            return;
+        }
+        group.swap(from, to as usize);
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// Puts a dragged playlist right before another one, in that one's part of the sidebar.
+    fn place_playlist(&mut self, dragged: String, before: String, cx: &mut Context<Self>) {
+        if dragged == before {
+            return;
+        }
+        self.settings.pinned_playlists.retain(|p| *p != dragged);
+        for f in &mut self.settings.folders {
+            f.playlists.retain(|p| *p != dragged);
+        }
+        self.settings.playlist_order.retain(|p| *p != dragged);
+        let group = self.playlist_group(&before);
+        group.retain(|p| *p != dragged);
+        let at = group.iter().position(|p| *p == before).unwrap_or(group.len());
+        group.insert(at, dragged);
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn toggle_pin(&mut self, browse_id: String, cx: &mut Context<Self>) {
+        let pinned = &mut self.settings.pinned_playlists;
+        if pinned.contains(&browse_id) {
+            pinned.retain(|p| *p != browse_id);
+        } else {
+            for f in &mut self.settings.folders {
+                f.playlists.retain(|p| *p != browse_id);
+            }
+            self.settings.pinned_playlists.push(browse_id);
         }
         self.settings.save();
         cx.notify();
@@ -3574,7 +3668,7 @@ impl YtmApp {
         })
         .detach();
         let notice = match status {
-            LikeStatus::Like => i18n::t("Zu deinen Lieblingssongs hinzugefügt"),
+            LikeStatus::Like => i18n::t("Gefällt dir – steht jetzt in deinen Lieblingssongs"),
             LikeStatus::Dislike => i18n::t("Gefällt dir nicht – kommt seltener"),
             LikeStatus::Indifferent => i18n::t("Bewertung entfernt"),
         };
@@ -3627,6 +3721,19 @@ impl YtmApp {
 
     // ---- rendering -------------------------------------------------------
 
+    /// How much wider the content would be with no side panel open and the sidebar expanded.
+    /// Tiles are sized for that width, so opening or closing a panel or collapsing the
+    /// sidebar does not resize every card: the carousels show more or fewer of them instead.
+    fn width_slack(&self) -> f32 {
+        let panel = if self.side_panel.is_some() && self.overlay.is_none() && self.current().is_some() {
+            SIDE_PANEL_WIDTH + 8.
+        } else {
+            0.
+        };
+        let expanded = SidebarMetrics::of(self.settings.sidebar_size).width;
+        panel - (expanded - self.sidebar_width())
+    }
+
     fn sidebar_width(&self) -> f32 {
         let m = SidebarMetrics::of(self.settings.sidebar_size);
         // Collapsed: the card's padding and the row's on each side of the cover.
@@ -3645,6 +3752,9 @@ impl YtmApp {
         let browse_id = playlist.browse_id.clone();
         let this = cx.entity().downgrade();
         let m = SidebarMetrics::of(self.settings.sidebar_size);
+        let pinned = self.settings.pinned_playlists.contains(&playlist.browse_id);
+        let (first, last) = self.playlist_edges(&playlist.browse_id);
+        let drop_before = playlist.browse_id.clone();
         div()
             .id(ElementId::Name(format!("sidebar-playlist-{}", playlist.browse_id).into()))
             .flex()
@@ -3684,6 +3794,7 @@ impl YtmApp {
                             )
                         }),
                 )
+                .when(pinned, |d| d.child(Icon::new(Lucide::Pin).size_3().flex_none().mr_1().text_color(p::faint())))
             })
             .when(collapsed, |d| {
                 let subtitle = playlist.subtitle.replace(" • ", " · ");
@@ -3707,6 +3818,11 @@ impl YtmApp {
                 d.tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
             })
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| DragLabel(dragged.title.clone())))
+            // Dropped on another playlist, it takes that one's place, in its part of the sidebar.
+            .drag_over::<DraggedPlaylist>(|style, _, _, _| style.border_t_2().border_color(p::accent()))
+            .on_drop(cx.listener(move |this, dragged: &DraggedPlaylist, _, cx| {
+                this.place_playlist(dragged.browse_id.clone(), drop_before.clone(), cx)
+            }))
             .on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Collection(target.clone()), cx)))
             .context_menu(move |menu, window, cx| {
                 let this = this.clone();
@@ -3714,7 +3830,27 @@ impl YtmApp {
                 let folders = folders.clone();
                 let (edit_this, delete_this) = (this.clone(), this.clone());
                 let (edit_target, delete_target) = (playlist_target.clone(), playlist_target.clone());
+                let (pin_this, up_this, down_this) = (this.clone(), this.clone(), this.clone());
+                let (pin_id, up_id, down_id) = (browse_id.clone(), browse_id.clone(), browse_id.clone());
                 let menu = menu
+                    .item(
+                        PopupMenuItem::new(if pinned { i18n::t("Lösen") } else { i18n::t("Anheften") })
+                            .icon(Icon::new(if pinned { Lucide::PinOff } else { Lucide::Pin }))
+                            .on_click(move |_, _, cx| {
+                                pin_this.update(cx, |this, cx| this.toggle_pin(pin_id.clone(), cx)).ok();
+                            }),
+                    )
+                    .item(PopupMenuItem::new(i18n::t("Nach oben")).icon(Icon::new(Lucide::ArrowUp)).disabled(first).on_click(
+                        move |_, _, cx| {
+                            up_this.update(cx, |this, cx| this.shift_playlist(up_id.clone(), -1, cx)).ok();
+                        },
+                    ))
+                    .item(PopupMenuItem::new(i18n::t("Nach unten")).icon(Icon::new(Lucide::ArrowDown)).disabled(last).on_click(
+                        move |_, _, cx| {
+                            down_this.update(cx, |this, cx| this.shift_playlist(down_id.clone(), 1, cx)).ok();
+                        },
+                    ))
+                    .separator()
                     .item(PopupMenuItem::new(i18n::t("Bearbeiten …")).icon(Icon::new(Lucide::Pencil)).on_click(move |_, window, cx| {
                         edit_this.update(cx, |this, cx| this.open_playlist_editor(edit_target.clone(), false, window, cx)).ok();
                     }))
@@ -3936,12 +4072,17 @@ impl YtmApp {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         if self.signed_in {
-            rows.push(self.render_sidebar_pinned("pinned-liked", Lucide::Heart, i18n::t("Lieblingssongs"), i18n::t("Deine Likes"), liked_songs(), true, cx));
+            rows.push(self.render_sidebar_pinned("pinned-liked", Lucide::Heart, i18n::t("Lieblingssongs"), i18n::t("Was dir gefällt"), liked_songs(), true, cx));
             rows.push(self.render_sidebar_pinned("pinned-history", Lucide::Clock, i18n::t("Verlauf"), i18n::t("Zuletzt gehört"), history(), false, cx));
         }
         match &self.library {
             Load::Ready(list) => {
                 let by_id: HashMap<&str, &Collection> = list.iter().map(|c| (c.browse_id.as_str(), c)).collect();
+                for id in &self.settings.pinned_playlists {
+                    if let Some(playlist) = by_id.get(id.as_str()) {
+                        rows.push(self.render_sidebar_playlist(playlist, None, cx));
+                    }
+                }
                 for folder in &self.settings.folders {
                     let inside: Vec<&Collection> = folder.playlists.iter().filter_map(|id| by_id.get(id.as_str()).copied()).collect();
                     rows.push(self.render_sidebar_folder(folder, inside.iter().map(|c| c.title.clone()).collect(), cx));
@@ -3951,15 +4092,9 @@ impl YtmApp {
                         }
                     }
                 }
-                for playlist in list.iter() {
-                    // Liked songs are pinned on top already.
-                    if playlist.browse_id == api::LIKED_SONGS_ID {
-                        continue;
-                    }
-                    let filed = self.settings.folders.iter().any(|f| f.playlists.contains(&playlist.browse_id));
-                    if !filed {
-                        rows.push(self.render_sidebar_playlist(playlist, None, cx));
-                    }
+                // Liked songs are pinned on top already.
+                for playlist in self.loose_playlists(list) {
+                    rows.push(self.render_sidebar_playlist(playlist, None, cx));
                 }
             }
             Load::Loading => rows.push(div().px_2p5().py_2().child(logo_loader("sidebar-loader", px(18.))).into_any_element()),
@@ -4521,7 +4656,7 @@ impl YtmApp {
         let account = if self.signed_in {
             settings_row(
                 i18n::t("Google-Konto"),
-                i18n::t("Angemeldet. Likes, Playlists und Verlauf gehören zu diesem Konto."),
+                i18n::t("Angemeldet. „Gefällt mir“, Playlists und Verlauf gehören zu diesem Konto."),
                 Button::new("sign-out")
                     .small()
                     .ghost()
@@ -5199,11 +5334,12 @@ impl YtmApp {
         let (can_back, can_forward) = self.shelf_can_page(shelf_ix);
 
         let width = self.shelf_widths.borrow().get(&shelf_ix).copied().unwrap_or(0.);
+        let sizing = if width > 0. { width + self.width_slack() } else { 0. };
         let song_grid = only == Some(TileKind::Song) && tracks.len() >= 6;
-        let step = if song_grid { song_column_width(width) } else { fitted_cover(width) + TILE_PADDING } + SHELF_GAP;
+        let step = if song_grid { song_column_width(sizing) } else { fitted_cover(sizing) + TILE_PADDING } + SHELF_GAP;
         self.keep_shelf_aligned(shelf_ix, step);
         let body = if song_grid {
-            self.render_song_grid(shelf_ix, tracks, width, cx)
+            self.render_song_grid(shelf_ix, tracks, sizing, cx)
         } else {
             div()
                 .id(ElementId::NamedInteger("shelf-scroll".into(), shelf_ix as u64))
@@ -5214,7 +5350,7 @@ impl YtmApp {
                 // The wheel's vertical turn scrolls the page, not the carousel under the mouse.
                 .restrict_scroll_to_axis()
                 .pb_2()
-                .children(self.shelf_tiles(shelf_ix, &shelf.items, fitted_cover(width), cx))
+                .children(self.shelf_tiles(shelf_ix, &shelf.items, fitted_cover(sizing), cx))
                 // Scrolled by hand, the arrows follow.
                 .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                 .into_any_element()
@@ -5477,6 +5613,7 @@ impl YtmApp {
                     )
                     .child(self.render_artist_links(&format!("cell-{shelf_ix}-{ix}"), track, cx)),
             )
+            .children(track.duration.clone().map(song_length))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.tile_state(&video_id) != TileState::Idle {
                     this.toggle(cx);
@@ -5542,17 +5679,16 @@ impl YtmApp {
         }
         match &self.library {
             Load::Ready(list) => {
-                // As many equal columns as fit; tiles grow to fill them, so the grid starts
-                // flush left and ends flush right.
+                // Tiles are sized to fill the content's full width exactly; with a panel open or
+                // the sidebar collapsed they keep that size and fewer or more fit in a row.
                 let width = self.content_width.get() - 64.;
-                let tile_width = fit_whole(width, TILE_COVER + TILE_PADDING).unwrap_or(TILE_COVER + TILE_PADDING);
-                let columns = ((width + SHELF_GAP) / (tile_width + SHELF_GAP)).round().max(1.) as u16;
+                let tile_width = fit_whole(width + self.width_slack(), TILE_COVER + TILE_PADDING).unwrap_or(TILE_COVER + TILE_PADDING);
                 div()
                     .flex()
                     .flex_col()
                     .gap_6()
                     .child(heading(i18n::t("Bibliothek")))
-                    .child(div().grid().grid_cols(columns).gap(px(SHELF_GAP)).children(list.iter().enumerate().map(|(ix, c)| {
+                    .child(div().flex().flex_wrap().gap(px(SHELF_GAP)).children(list.iter().enumerate().map(|(ix, c)| {
                         let target = c.clone();
                         sized_tile(
                             ElementId::NamedInteger("library-tile".into(), ix as u64),
@@ -5826,7 +5962,7 @@ impl YtmApp {
             if signed_in {
                 let (t, status) = (track.clone(), rating);
                 menu = menu.separator().item(item(
-                    if status == Some(LikeStatus::Like) { i18n::t("Aus Lieblingssongs entfernen") } else { i18n::t("Zu Lieblingssongs") },
+                    if status == Some(LikeStatus::Like) { i18n::t("Gefällt mir entfernen") } else { i18n::t("Gefällt mir") },
                     Lucide::Heart,
                     Rc::new(move |this, _, cx| {
                         let next = if status == Some(LikeStatus::Like) { LikeStatus::Indifferent } else { LikeStatus::Like };
@@ -5835,7 +5971,7 @@ impl YtmApp {
                 ));
                 let t = track.clone();
                 menu = menu.item(item(
-                    if status == Some(LikeStatus::Dislike) { i18n::t("Dislike entfernen") } else { i18n::t("Gefällt mir nicht") },
+                    if status == Some(LikeStatus::Dislike) { i18n::t("Gefällt mir nicht entfernen") } else { i18n::t("Gefällt mir nicht") },
                     Lucide::ThumbsDown,
                     Rc::new(move |this, _, cx| {
                         let next = if status == Some(LikeStatus::Dislike) { LikeStatus::Indifferent } else { LikeStatus::Dislike };
@@ -6044,6 +6180,7 @@ impl YtmApp {
                     )
                     .child(div().text_xs().truncate().text_color(p::muted()).child(track.artists.clone())),
             )
+            .children(track.duration.clone().map(song_length))
             .child(
                 div()
                     .flex_none()
@@ -6081,7 +6218,7 @@ impl YtmApp {
         div()
             .flex()
             .flex_col()
-            .w(px(320.))
+            .w(px(SIDE_PANEL_WIDTH))
             .h_full()
             .flex_none()
             .child(
@@ -6155,7 +6292,7 @@ impl YtmApp {
             return div()
                 .flex()
                 .flex_col()
-                .w(px(340.))
+                .w(px(SIDE_PANEL_WIDTH))
                 .h_full()
                 .flex_none()
                 .child(
@@ -6204,7 +6341,7 @@ impl YtmApp {
         div()
             .flex()
             .flex_col()
-            .w(px(340.))
+            .w(px(SIDE_PANEL_WIDTH))
             .h_full()
             .flex_none()
             .child(
@@ -6280,7 +6417,7 @@ impl YtmApp {
         div()
             .flex()
             .flex_col()
-            .w(px(340.))
+            .w(px(SIDE_PANEL_WIDTH))
             .h_full()
             .flex_none()
             .child(
@@ -6508,12 +6645,14 @@ impl YtmApp {
 
     fn open_fullscreen(&mut self, open: bool, cx: &mut Context<Self>) {
         self.fullscreen = open && self.current().is_some();
+        // The full-screen player's background is the blurred cover, glow setting or not.
+        self.ensure_backdrop(cx);
         cx.notify();
     }
 
     /// Fetches and blurs the playing song's cover for the backdrop, once per song.
     fn ensure_backdrop(&mut self, cx: &mut Context<Self>) {
-        if !self.ambient_on() {
+        if !self.ambient_on() && !self.fullscreen {
             return;
         }
         let Some(track) = self.current().cloned() else { return };
@@ -6683,7 +6822,7 @@ impl YtmApp {
                         .hover(move |d| if liked { d.bg(p::hover()) } else { d.bg(p::hover()).text_color(p::text()) })
                         .child(Icon::empty().path(if liked { "app/heart-filled.svg" } else { "app/heart.svg" }).size(px(16.)))
                         .tooltip(move |window, cx| {
-                            Tooltip::new(if liked { i18n::t("Aus Lieblingssongs entfernen") } else { i18n::t("Zu Lieblingssongs") }).build(window, cx)
+                            Tooltip::new(if liked { i18n::t("Gefällt mir entfernen") } else { i18n::t("Gefällt mir") }).build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_like(cx))),
                 )
@@ -6693,7 +6832,7 @@ impl YtmApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Ellipsis)
-                    .tooltip(i18n::t("Liken, Teilen und mehr"))
+                    .tooltip(i18n::t("Gefällt mir, Teilen und mehr"))
                     // Opens upward from the button, so the button stays visible.
                     .dropdown_menu_with_anchor(Anchor::BottomLeft, move |m, window, cx| menu(m, window, cx))
             }));
@@ -6808,22 +6947,29 @@ impl YtmApp {
                             .text_color(p::text())
                             .child(track.title.clone()),
                     )
-                    // Each artist on its own, linked to their page.
+                    // Each artist on its own, linked to their page, all on one line: names that
+                    // do not fit shorten with an ellipsis instead of breaking onto a new line.
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .justify_center()
-                            .max_w_full()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_base()
                             .text_color(p::muted())
                             .children(track.artist_pages().into_iter().enumerate().map(|(ix, (name, page))| {
                                 let comma = ix > 0;
                                 div()
                                     .id(ElementId::NamedInteger("fs-artist".into(), ix as u64))
-                                    .when(comma, |d| d.child(", "))
+                                    .flex()
+                                    .min_w_0()
+                                    .when(comma, |d| d.child(div().flex_none().child(", ")))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .when(page.is_some(), |d| d.cursor_pointer().hover(|d| d.text_color(p::text()).underline()))
                                             .child(name),
                                     )
@@ -6868,7 +7014,7 @@ impl YtmApp {
                                     .path(if liked { "app/heart-filled.svg" } else { "app/heart.svg" })
                                     .when(liked, |i| i.text_color(p::accent())),
                             )
-                            .tooltip(if liked { i18n::t("Aus Lieblingssongs entfernen") } else { i18n::t("Zu Lieblingssongs") })
+                            .tooltip(if liked { i18n::t("Gefällt mir entfernen") } else { i18n::t("Gefällt mir") })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_like(cx))),
                     )
                     .child(
@@ -6876,7 +7022,7 @@ impl YtmApp {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::ThumbsDown).when(disliked, |i| i.text_color(p::accent())))
-                            .tooltip(if disliked { i18n::t("Dislike entfernen") } else { i18n::t("Gefällt mir nicht") })
+                            .tooltip(if disliked { i18n::t("Gefällt mir nicht entfernen") } else { i18n::t("Gefällt mir nicht") })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_dislike(cx))),
                     )
                     .child(
@@ -6914,13 +7060,15 @@ impl YtmApp {
                     .child(self.render_volume(true, cx)),
             );
 
+        // An open panel runs the full height on the right, as in the main window; the player
+        // stays centered in the room left of it.
         let side = self.side_panel.map(|panel| {
             div()
-                .h(px(560.))
-                .max_h_full()
-                .rounded_xl()
+                .flex_none()
+                .h_full()
+                .rounded(px(CARD_RADIUS))
                 .overflow_hidden()
-                .bg(p::with_alpha(p::bg(), 0xd0))
+                .bg(p::with_alpha(p::bg(), 0xe0))
                 .border_1()
                 .border_color(p::border())
                 .child(match panel {
@@ -6936,22 +7084,28 @@ impl YtmApp {
             .min_h_0()
             .overflow_hidden()
             .bg(p::frame())
-            // A dim, cropped copy of the cover tints the background.
-            .children(big.map(|url| {
-                img(url)
+            // The blurred cover fills the whole background evenly, behind one even veil: no
+            // letterbox bars of a video thumbnail, no fade into black at the bottom.
+            .children(self.backdrop.clone().filter(|(id, _)| *id == track.video_id).map(|(key, image)| {
+                div()
                     .absolute()
                     .top_0()
                     .left_0()
                     .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .opacity(0.22)
+                    .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                    .with_animation(
+                        ElementId::Name(format!("fs-backdrop-{key}").into()),
+                        Animation::new(Duration::from_millis(600)),
+                        |layer, t| layer.opacity(t),
+                    )
             }))
             .child(
-                div().absolute().top_0().left_0().size_full().bg(linear_gradient(
-                    180.,
-                    linear_color_stop(p::with_alpha(p::frame(), 0x80), 0.),
-                    linear_color_stop(p::frame(), 0.9),
-                )),
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(p::with_alpha(p::frame(), if p::is_light() { 0xb0 } else { 0x9c })),
             )
             .child(
                 div()
@@ -6960,11 +7114,11 @@ impl YtmApp {
                     .left_0()
                     .size_full()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_16()
-                    .px_12()
-                    .child(info)
+                    .gap_6()
+                    .pt(px(56.))
+                    .pb_6()
+                    .px_6()
+                    .child(div().flex().flex_1().min_w_0().items_center().justify_center().child(info))
                     .children(side),
             )
             .child(
@@ -7125,6 +7279,11 @@ impl Render for YtmApp {
 }
 
 // ---- small building blocks ---------------------------------------------------
+
+/// A song's length at the end of a compact row (queue, related songs).
+fn song_length(text: String) -> AnyElement {
+    div().flex_none().text_xs().text_color(p::faint()).child(text).into_any_element()
+}
 
 fn heading(text: impl Into<SharedString>) -> impl IntoElement {
     div().text_2xl().font_weight(FontWeight::BOLD).text_color(p::text()).child(text.into())
@@ -7663,6 +7822,8 @@ fn tile(id: ElementId, thumbnail: Option<String>, title: String, subtitle: Strin
 
 /// The cover of a tile at its usual size.
 const TILE_COVER: f32 = 156.;
+/// Queue, lyrics and related songs all open to this width.
+const SIDE_PANEL_WIDTH: f32 = 340.;
 /// The space between tiles, and between song columns, on a carousel.
 const SHELF_GAP: f32 = 8.;
 /// A tile is its cover plus this padding.
