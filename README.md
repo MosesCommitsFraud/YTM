@@ -9,7 +9,7 @@
 
 <p align="center">
   A native YouTube Music app for the desktop.<br>
-  Rust and <a href="https://www.gpui.rs">GPUI</a> instead of a browser wrapper: fast, light, calm.
+  Rust and <a href="https://www.gpui.rs">GPUI</a>
 </p>
 
 <p align="center">
@@ -26,19 +26,15 @@
 
 ## What's in it
 
-- **Native interface.** Every view is the app's own. Starts fast, scrolls smoothly and needs
-  a fraction of the memory of the old Electron version.
+- **Native interface.** <a href="https://www.gpui.rs">GPUI</a> as the interface.
 - **Everything for listening.** Home and Explore, search with suggestions, artist, album and
-  playlist pages, a queue, a full-screen player, play next and add to queue.
+  playlist pages, a queue, a full-screen player, play next and add to queue. Made to feel like a certain other streaming service app.
 - **Synced lyrics.** Time-stamped lines from [LRCLIB](https://lrclib.net) that follow along;
   click a line to jump there.
-- **Ad blocker** and the other old plugins built in, each with a switch in Settings.
-- **Your library in the sidebar.** Liked songs and history on top, then your playlists:
-  pin them, reorder them, sort them into folders.
-- **Nine themes**, six dark and three light, and an optional tint from the playing song's cover.
+- **Ad blocker** and the other plugins built in, each with a switch in Settings.
 - **Downloads** as MP3 with tags and cover, **Discord status**, the Windows media keys,
   notifications, and signed **automatic updates**.
-- **German and English.**
+- **German and English.** For now.
 
 Signing in is optional: everything but the library, likes and history works without a Google
 account. All screenshots here are taken signed out.
@@ -155,16 +151,6 @@ Debug switches (environment variables):
 | `YTM_SELFTEST_KIND=album\|playlist\|artist` | Which search result the self-test opens |
 | `YTM_NO_UPDATE=1` | Skips the update check |
 | `RUST_LOG=ytm=debug` | More logging |
-
-## Release
-
-Actions → **Release** → **Run workflow** with a version (e.g. `2.1.0`). The workflow sets
-the version, tags it and builds signed installers and updates for Windows, macOS and Linux
-into a draft release; publishing the draft rolls it out to installed copies. Details, the
-signing key and what users get: [`docs/releasing.md`](docs/releasing.md).
-
-The app icon is drawn in code: [`design/app-icon/export_final.py`](design/app-icon/export_final.py)
-renders it (with headless Chrome) into [`resources/`](resources).
 
 ## License
 
