@@ -404,8 +404,10 @@ impl Bridge {
         self.command(None, script, cx);
     }
 
-    pub fn toggle(&mut self, cx: &mut Context<Self>) {
-        self.command(None, "window.__ytm && window.__ytm.toggle();".into(), cx);
+    /// The song the page may move on to by itself; it stops any other.
+    pub fn set_next(&mut self, video_id: Option<&str>, cx: &mut Context<Self>) {
+        let id = video_id.map(Value::from).unwrap_or(Value::Null);
+        self.command(None, format!("window.__ytm && window.__ytm.setNext({id});"), cx);
     }
 
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {

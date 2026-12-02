@@ -469,6 +469,8 @@ pub struct YtmApp {
     play_requested: Option<(String, std::time::Instant)>,
     /// Paused while the requested song was still loading: keep it paused once it arrives.
     pause_on_load: bool,
+    /// The song the page was last told may follow the current one (see `allowed_next`).
+    next_sent: Option<Option<String>>,
     /// A song the page started on its own, while the app looks up its details.
     adopting: Option<String>,
 
@@ -692,6 +694,7 @@ impl YtmApp {
             signing_out: false,
             play_requested: None,
             pause_on_load: false,
+            next_sent: None,
             adopting: None,
             synced: Load::Idle,
             synced_line: None,
@@ -1198,6 +1201,9 @@ impl YtmApp {
                         .detach();
                     }
                 }
+                // A new page knows nothing of the queue yet.
+                self.next_sent = None;
+                self.send_allowed_next(cx);
                 // Keep the user's volume across page reloads.
                 let volume = self.player.volume;
                 self.bridge.update(cx, |b, cx| b.set_volume(volume, cx));
@@ -1239,14 +1245,15 @@ impl YtmApp {
                     }
                     self.player.paused = true;
                 }
-                // A song the page loaded gaplessly reports only what it has buffered so far.
+                // Until the page knows the song's length, show the listed one. Once it does, its
+                // own is right: the listed length may belong to another version of the song.
                 if let Some(listed) = self
                     .current()
                     .filter(|t| state.video_id.as_deref() == Some(t.video_id.as_str()))
                     .and_then(|t| t.duration.as_deref())
                     .and_then(lyrics::parse_duration)
                 {
-                    if listed > 0. && (self.player.duration - listed).abs() > 2. {
+                    if listed > 0. && self.player.duration <= 0. {
                         self.player.duration = listed;
                     }
                 }
@@ -1258,6 +1265,7 @@ impl YtmApp {
                     }
                 }
                 self.follow_page(cx);
+                self.send_allowed_next(cx);
                 self.report_to_system(cx);
                 self.report_to_discord();
                 self.follow_synced_line(cx);
@@ -2194,7 +2202,7 @@ impl YtmApp {
         if !self.settings.autoplay {
             if !self.player.paused {
                 log::info!("queue finished; autoplay is off");
-                self.bridge.update(cx, |b, cx| b.toggle(cx));
+                self.bridge.update(cx, |b, cx| b.set_paused(true, cx));
             }
             return;
         }
@@ -3394,9 +3402,37 @@ impl YtmApp {
             return;
         }
         self.pause_on_load = false;
-        self.player.paused = !self.player.paused;
-        self.bridge.update(cx, |b, cx| b.toggle(cx));
+        // Send the state the user sees and wants, not a flip: the page may differ for a moment.
+        let paused = !self.player.paused;
+        self.player.paused = paused;
+        self.bridge.update(cx, |b, cx| b.set_paused(paused, cx));
         cx.notify();
+    }
+
+    /// The song that may follow the current one when the page moves on by itself: `"*"` for
+    /// any (YouTube Music's autoplay after the queue), `None` for none. The page stops any
+    /// other song at once, so its own queue never plays for a moment between two songs.
+    fn allowed_next(&self) -> Option<String> {
+        let index = self.queue_index?;
+        let current = self.queue.get(index)?;
+        if self.settings.repeat == Repeat::One {
+            return Some(current.video_id.clone());
+        }
+        if let Some(next) = self.queue.get(index + 1) {
+            return Some(next.video_id.clone());
+        }
+        if self.settings.repeat == Repeat::All {
+            return self.queue.first().map(|t| t.video_id.clone());
+        }
+        self.settings.autoplay.then(|| "*".to_string())
+    }
+
+    fn send_allowed_next(&mut self, cx: &mut Context<Self>) {
+        let next = self.allowed_next();
+        if self.next_sent.as_ref() != Some(&next) {
+            self.bridge.update(cx, |b, cx| b.set_next(next.as_deref(), cx));
+            self.next_sent = Some(next);
+        }
     }
 
     fn next(&mut self, cx: &mut Context<Self>) {

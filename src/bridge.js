@@ -204,8 +204,61 @@
     return !!(p && p.classList && p.classList.contains("ad-showing"));
   };
 
+  // The length of the loaded video in whole seconds, from the player's own data.
+  function videoLength(videoId) {
+    try {
+      const details = player().getPlayerResponse().videoDetails;
+      if (details && details.videoId === videoId) return Number(details.lengthSeconds) || 0;
+    } catch (_) {}
+    return 0;
+  }
+
+  const currentId = () => {
+    try {
+      return player().getVideoData().video_id || null;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  // ---- the page's own queue -------------------------------------------------
+  // At the end of a song the page moves on to the next song of *its* queue, gaplessly.
+  // The app owns the queue: it tells the page which song may follow (`allowedNext`, "*" for
+  // any, at the end of the queue with autoplay on), and any other song is stopped at once,
+  // instead of playing for a moment before the app puts its own song in.
+  let requested = new URLSearchParams(location.search).get("v");
+  let allowedNext = null;
+  let seenId = null;
+  let endedFor = null;
+  let stray = null;
+  function watchSong() {
+    const v = video();
+    const id = currentId();
+    if (!v || !id || isAd() || id === seenId) return;
+    const previous = seenId;
+    seenId = id;
+    if (!previous || id === requested || allowedNext === "*" || id === allowedNext) {
+      stray = null;
+      return;
+    }
+    stray = id;
+    v.pause();
+    if (requested && requested !== previous) {
+      // The app already asked for another song: the page went its own way instead.
+      load(requested);
+    } else if (endedFor !== previous) {
+      endedFor = previous;
+      post({ type: "ended" });
+    }
+  }
+
+  function setNext(videoId) {
+    allowedNext = videoId;
+  }
+
   let lastSent = "";
   function sendState(force) {
+    watchSong();
     const p = player();
     const v = video();
     if (!v) return;
@@ -223,6 +276,10 @@
         time = p.getCurrentTime() || 0;
         duration = p.getDuration() || 0;
       } catch (_) {}
+      // A song the page loaded gaplessly reports only what it has buffered so far; the
+      // video's own length is right then, and also when the listed length is not.
+      const length = videoLength(videoId);
+      if (length > 0 && Math.abs(duration - length) > 1.5) duration = length;
     }
     const state = {
       type: "state",
@@ -302,38 +359,76 @@
     }
     applyVolume();
     v.addEventListener("pause", reportDialog);
-    // Paused while the song loaded: the player starts it anyway once it arrives.
+    // Paused by the user: the page must not start again by itself (a song that finished
+    // loading, a seek, a gapless next song). Nor may a song the app did not ask for play.
     v.addEventListener("play", () => {
-      if (holdPaused && !isAd()) v.pause();
+      if (isAd()) return;
+      if (holdPaused || (stray && currentId() === stray)) v.pause();
     });
     v.addEventListener("ended", () => {
       sendState(true);
       // The end of an ad is not the end of the song.
-      if (!isAd()) post({ type: "ended" });
+      const id = currentId();
+      if (!isAd() && endedFor !== id) {
+        endedFor = id;
+        post({ type: "ended" });
+      }
     });
   }
 
+  // The player announces a new song before its sound starts; the <video> events come later.
+  let hookedPlayer = null;
+  function hookPlayer() {
+    const p = player();
+    if (!p || p === hookedPlayer || typeof p.addEventListener !== "function") return;
+    hookedPlayer = p;
+    for (const ev of ["videodatachange", "onVideoDataChange", "onStateChange"]) {
+      try {
+        p.addEventListener(ev, watchSong);
+      } catch (_) {}
+    }
+  }
+
   function openWatchPage(videoId, playlistId) {
+    // The new page starts the song by itself; it reads this to keep it paused.
+    try {
+      sessionStorage.setItem("ytmHoldPaused", holdPaused ? "1" : "");
+    } catch (_) {}
     post({ type: "navigating" });
     const list = playlistId ? `&list=${encodeURIComponent(playlistId)}` : "";
     location.assign(`/watch?v=${encodeURIComponent(videoId)}${list}`);
   }
 
   let playToken = 0;
-  // The user paused while a song was loading: keep it paused until they press play.
+  // The user paused: keep it paused until they press play.
   let holdPaused = false;
+  try {
+    holdPaused = sessionStorage.getItem("ytmHoldPaused") === "1";
+    sessionStorage.removeItem("ytmHoldPaused");
+  } catch (_) {}
+
+  // Loads a song into the player and starts it, unless the user paused meanwhile.
+  function load(videoId) {
+    const p = player();
+    requested = videoId;
+    stray = null;
+    endedFor = null;
+    p.loadVideoById(videoId);
+    setTimeout(() => {
+      if (holdPaused) return;
+      try {
+        p.playVideo();
+      } catch (_) {}
+    }, 50);
+  }
+
   function play(videoId, playlistId) {
     holdPaused = false;
+    requested = videoId;
     const p = player();
     if (p && typeof p.loadVideoById === "function") {
       const token = ++playToken;
-      p.loadVideoById(videoId);
-      setTimeout(() => {
-        if (holdPaused) return;
-        try {
-          p.playVideo();
-        } catch (_) {}
-      }, 50);
+      load(videoId);
       // Signed in, the start page's player sometimes ignores the call: then open the watch page.
       setTimeout(() => {
         if (token !== playToken) return;
@@ -354,11 +449,9 @@
   }
 
   function toggle() {
-    holdPaused = false;
     const v = video();
     if (!v) return;
-    if (v.paused) v.play();
-    else v.pause();
+    setPaused(!v.paused);
   }
 
   function setPaused(paused) {
@@ -443,7 +536,7 @@
     if (video()) video().muted = muted;
   }
 
-  window.__ytm = { api, uploadImage, play, toggle, setPaused, seek, setVolume, setMuted, debug };
+  window.__ytm = { api, uploadImage, play, toggle, setPaused, setNext, seek, setVolume, setMuted, debug };
 
   // Keep the page from asking "Video paused. Continue watching?" while it is hidden.
   setInterval(() => {
@@ -452,6 +545,7 @@
 
   const boot = setInterval(() => {
     hookVideo();
+    hookPlayer();
     if (!cfg("INNERTUBE_CONTEXT", null)) return;
     if (!window.__ytmReady) {
       window.__ytmReady = true;
@@ -459,5 +553,8 @@
     }
   }, 250);
   setTimeout(() => clearInterval(boot), 60 * 60 * 1000);
-  setInterval(hookVideo, 2000);
+  setInterval(() => {
+    hookVideo();
+    hookPlayer();
+  }, 2000);
 })();
