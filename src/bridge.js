@@ -12,7 +12,15 @@
 
   if (location.hostname !== "music.youtube.com") {
     // Login, consent and other Google pages: only report where we are.
-    const report = () => post({ type: "page", host: location.hostname, url: location.href });
+    const report = () => {
+      post({ type: "page", host: location.hostname, url: location.href });
+      // Self-test: press "Reject all" on the consent page (its first form's button).
+      const config = window.__ytmConfig || {};
+      if (config.declineConsent && location.hostname.startsWith("consent.")) {
+        const button = document.querySelector("form[action*='save'] button, form button");
+        if (button) button.click();
+      }
+    };
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", report);
     } else {

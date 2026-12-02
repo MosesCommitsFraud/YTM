@@ -33,6 +33,10 @@ pub struct PageConfig {
     pub exponential_volume: bool,
     /// The language YouTube Music answers in ("de", "en").
     pub language: &'static str,
+    /// Self-test only: decline Google's cookie consent page by itself, so a fresh test
+    /// profile reaches the music without anyone clicking.
+    #[serde(rename = "declineConsent")]
+    pub decline_consent: bool,
 }
 
 impl PageConfig {
@@ -42,6 +46,7 @@ impl PageConfig {
             adblock: settings.adblock,
             exponential_volume: settings.exponential_volume,
             language: settings.language.code(),
+            decline_consent: std::env::var_os("YTM_SELFTEST").is_some(),
         }
     }
 }
