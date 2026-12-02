@@ -4652,6 +4652,17 @@ impl YtmApp {
         }
     }
 
+    /// Settings shows its sections as icons only when the content is narrow.
+    fn settings_compact(&self) -> bool {
+        self.content_width.get() - 64. < 720.
+    }
+
+    /// The width the settings cards get: the content minus the section list, gaps and padding.
+    fn settings_room(&self) -> f32 {
+        let nav = if self.settings_compact() { 36. + 16. } else { 200. + 40. };
+        self.content_width.get() - 64. - nav - 32.
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let account = if self.signed_in {
             settings_row(
@@ -4726,7 +4737,8 @@ impl YtmApp {
             ],
             SettingsSection::Version => vec![self.render_update_card(cx)],
         };
-        let nav = div().flex().flex_col().gap_0p5().w(px(200.)).flex_none().children(SettingsSection::ALL.into_iter().map(|s| {
+        let compact = self.settings_compact();
+        let nav = div().flex().flex_col().gap_0p5().w(px(if compact { 36. } else { 200. })).flex_none().children(SettingsSection::ALL.into_iter().map(|s| {
             let active = s == section;
             div()
                 .id(SharedString::from(format!("settings-section-{}", s.title())))
@@ -4734,7 +4746,7 @@ impl YtmApp {
                 .items_center()
                 .gap_2p5()
                 .h(px(36.))
-                .px_3()
+                .map(|d| if compact { d.justify_center().tooltip(move |window, cx| Tooltip::new(s.title()).build(window, cx)) } else { d.px_3() })
                 .rounded_md()
                 .text_sm()
                 .cursor_pointer()
@@ -4742,7 +4754,7 @@ impl YtmApp {
                 .when(active, |d| d.bg(p::active()))
                 .hover(|d| d.bg(p::hover()).text_color(p::text()))
                 .child(Icon::new(s.icon()).size_4().when(active, |i| i.text_color(p::accent())))
-                .child(s.title())
+                .when(!compact, |d| d.child(s.title()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_section = s;
                     cx.notify();
@@ -4750,11 +4762,21 @@ impl YtmApp {
         }));
         div()
             .flex()
-            .gap_10()
+            .map(|d| if compact { d.gap_4() } else { d.gap_10() })
             .w_full()
             .max_w(px(980.))
             .mx_auto()
-            .child(div().flex().flex_col().gap_4().child(heading(i18n::t("Einstellungen"))).child(nav))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .flex_none()
+                    // Narrow, the heading moves over the cards; the icons start where the cards do.
+                    .when(!compact, |d| d.child(heading(i18n::t("Einstellungen"))))
+                    .when(compact, |d| d.pt(px(52.)))
+                    .child(nav),
+            )
             .child(
                 div()
                     .flex()
@@ -4763,7 +4785,8 @@ impl YtmApp {
                     .min_w_0()
                     .gap_4()
                     // Lines the first card up with the section list.
-                    .pt(px(52.))
+                    .when(!compact, |d| d.pt(px(52.)))
+                    .when(compact, |d| d.child(div().h(px(36.)).flex().items_center().child(heading(i18n::t("Einstellungen")))))
                     .children(cards),
             )
             .into_any_element()
@@ -4772,8 +4795,7 @@ impl YtmApp {
     /// The color themes as small pictures of the app, as T3 Code shows its themes. The
     /// pictures are laid out in fractions of their size, so they shrink without spilling.
     fn render_theme_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Room for the cards: the content minus the section list, gaps and padding.
-        let room = self.content_width.get() - 64. - 200. - 40. - 32.;
+        let room = self.settings_room();
         let columns = ((room + 12.) / (190. + 12.)).floor().clamp(2., 4.) as u16;
         let cards = p::THEMES.iter().enumerate().map(|(ix, theme)| {
             let selected = self.settings.theme == ix;
@@ -5047,33 +5069,44 @@ impl YtmApp {
         };
         let busy = self.update_checking || matches!(self.update, UpdateState::Installing(_));
 
+        // Narrow, the button moves under the status instead of squeezing it letter by letter.
         let status = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_3()
+            .gap_x_3()
+            .gap_y_2()
             .px_5()
             .py_3p5()
             .border_t_1()
             .border_color(p::border())
-            .child(div().size(px(7.)).flex_none().rounded_full().bg(dot))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
+                    .items_center()
+                    .gap_3()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(180.))
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(dot))
                     .child(
                         div()
                             .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(p::text())
-                            .child("YTM")
-                            .child(div().font_family(p::MONO).text_xs().text_color(p::muted()).child(current)),
-                    )
-                    .child(div().text_xs().text_color(p::muted()).child(detail)),
+                            .flex_col()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .text_sm()
+                                    .text_color(p::text())
+                                    .child("YTM")
+                                    .child(div().font_family(p::MONO).text_xs().text_color(p::muted()).child(current)),
+                            )
+                            .child(div().text_xs().text_color(p::muted()).child(detail)),
+                    ),
             )
             .child(
                 Button::new("check-updates")
@@ -5085,6 +5118,10 @@ impl YtmApp {
                     .on_click(cx.listener(|this, _, _, cx| this.watch_for_updates(true, cx))),
             );
 
+        // Two columns of changes where they have room, one where the content is narrow
+        // (the room beside Settings' section list, as for the theme cards).
+        let room = self.settings_room();
+        let change_columns = if room < 560. { 1 } else { 2 };
         let release_box = found.map(|release| {
             let points = updater::changes(release.notes.as_deref());
             let shown = points.len().min(6);
@@ -5123,8 +5160,10 @@ impl YtmApp {
                 }
                 UpdateState::Ready(_) => div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_3()
+                    .gap_x_3()
+                    .gap_y_1p5()
                     .child(
                         Button::new("restart-update")
                             .small()
@@ -5137,6 +5176,7 @@ impl YtmApp {
                     .into_any_element(),
                 _ => div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
@@ -5180,7 +5220,7 @@ impl YtmApp {
                         // One line per change, two columns: the list stays short however long the notes are.
                         div()
                             .grid()
-                            .grid_cols(2)
+                            .grid_cols(change_columns)
                             .gap_x_4()
                             .gap_y_1()
                             .children(points.into_iter().take(shown).map(|point| {
@@ -5486,7 +5526,7 @@ impl YtmApp {
                 .flex()
                 .flex_wrap()
                 .gap_x_2()
-                .children((0..tracks.len()).map(|ix| div().w(px(320.)).child(self.render_song_cell(KEY, &tracks, ix, cx))))
+                .children((0..tracks.len()).map(|ix| div().w(px(320.)).max_w_full().child(self.render_song_cell(KEY, &tracks, ix, cx))))
                 .into_any_element()
         } else {
             div().flex().flex_wrap().gap_2().children(self.shelf_tiles(KEY, &items, TILE_COVER, cx)).into_any_element()
@@ -5767,7 +5807,8 @@ impl YtmApp {
             this.play_list(shuffle_tracks.clone(), start, shuffle_playlist.clone(), cx);
         });
         let count = if page.tracks.is_empty() { String::new() } else { tr!("{} Songs", "{} songs", page.tracks.len()) };
-        let header_cover = cover(page.thumbnail.clone(), 168., collection.kind == CollectionKind::Artist);
+        let narrow = self.content_width.get() < 640.;
+        let header_cover = cover(page.thumbnail.clone(), if narrow { 112. } else { 168. }, collection.kind == CollectionKind::Artist);
         let header_cover = if page.owned && self.signed_in && collection.playlist_id().is_some() {
             self.render_editable_cover(collection, header_cover, cx)
         } else {
@@ -5784,6 +5825,7 @@ impl YtmApp {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .flex_1()
                     .min_w_0()
                     .child(section_label(match collection.kind {
                         CollectionKind::Album => i18n::t("Album"),
@@ -5791,12 +5833,20 @@ impl YtmApp {
                         CollectionKind::Playlist => i18n::t("Playlist"),
                         CollectionKind::Other => i18n::t("Liste"),
                     }))
-                    .child(div().text_3xl().font_weight(FontWeight::BOLD).text_color(p::text()).child(page.title.clone()))
+                    .child(
+                        div()
+                            .map(|d| if narrow { d.text_2xl() } else { d.text_3xl() })
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p::text())
+                            .child(page.title.clone()),
+                    )
                     .child(div().text_sm().text_color(p::muted()).child(page.subtitle.clone()))
                     .child(
+                        // The buttons wrap onto a second line rather than run out of the page.
                         div()
                             .mt_2()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
@@ -6092,7 +6142,12 @@ impl YtmApp {
                         div().text_xs().truncate().text_color(p::muted()).child(track.artists.clone()).into_any_element()
                     })),
             )
-            .child(div().w(px(220.)).flex_none().text_xs().text_color(p::faint()).child(album_link))
+            // The album column narrows first when the content gets narrow, then goes.
+            .map(|d| match self.content_width.get() {
+                w if w < 720. => d,
+                w if w < 960. => d.child(div().w(px(150.)).flex_none().text_xs().text_color(p::faint()).child(album_link)),
+                _ => d.child(div().w(px(220.)).flex_none().text_xs().text_color(p::faint()).child(album_link)),
+            })
             .child(
                 div()
                     .w(px(48.))
@@ -7655,12 +7710,16 @@ fn settings_card(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
+/// A setting: its name and hint, and its control on the right. Where the text would get
+/// narrower than it reads well, the control moves under it instead of squeezing it.
 fn settings_row(title: &'static str, hint: &'static str, control: AnyElement) -> AnyElement {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_6()
+        .gap_x_6()
+        .gap_y_2p5()
         .px_5()
         .py_3p5()
         .border_t_1()
@@ -7670,7 +7729,8 @@ fn settings_row(title: &'static str, hint: &'static str, control: AnyElement) ->
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .min_w_0()
+                .flex_1()
+                .min_w(px(200.))
                 .child(div().text_sm().text_color(p::text()).child(title))
                 .child(div().text_xs().line_height(rems(1.35)).text_color(p::muted()).child(hint)),
         )
