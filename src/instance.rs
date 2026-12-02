@@ -9,12 +9,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Where settings, the session and the WebView2 profile live: `%LOCALAPPDATA%\YTM`, or
+/// `YTM_DATA_DIR` for a separate, fresh profile (screenshots, testing signed out).
+pub fn data_dir() -> PathBuf {
+    match std::env::var_os("YTM_DATA_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("YTM"),
+    }
+}
+
 /// Where the WebView2 profile (and with it the Google sign-in) lives.
 pub fn profile_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("YTM")
-        .join("webview")
+    data_dir().join("webview")
 }
 
 /// Keeps the single-instance lock for the life of the process.
@@ -39,7 +45,13 @@ pub fn acquire(wait: bool) -> Option<InstanceGuard> {
 
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let mutex = unsafe { CreateMutexW(None, true, w!("Local\\YTM-single-instance")) }.ok()?;
+            // A separate data dir has its own profile, so it may run next to the normal app.
+            let name = if std::env::var_os("YTM_DATA_DIR").is_some() {
+                w!("Local\\YTM-single-instance-data-dir")
+            } else {
+                w!("Local\\YTM-single-instance")
+            };
+            let mutex = unsafe { CreateMutexW(None, true, name) }.ok()?;
             if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
                 return Some(InstanceGuard { _mutex: mutex });
             }

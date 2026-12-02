@@ -157,7 +157,7 @@ impl Default for Settings {
 }
 
 fn data_file(name: &str) -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("YTM").join(name)
+    crate::instance::data_dir().join(name)
 }
 
 fn path() -> PathBuf {
