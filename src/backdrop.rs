@@ -47,8 +47,12 @@ pub async fn load(client: Arc<dyn HttpClient>, url: String) -> Result<Arc<Render
 
 fn blur(bytes: &[u8]) -> Result<Arc<RenderImage>> {
     let cover = image::load_from_memory(bytes)?.to_rgba8();
-    let small = imageops::resize(&cover, SIDE, SIDE, FilterType::Triangle);
-    let mut blurred = imageops::blur(&small, SIGMA);
+    // The blur darkens the image's edges, which showed as a thin darker line where it meets
+    // the card's sides: blur a larger image and keep its middle, a slight zoom.
+    let margin = (SIGMA * 2.) as u32;
+    let small = imageops::resize(&cover, SIDE + 2 * margin, SIDE + 2 * margin, FilterType::Triangle);
+    let wide = imageops::blur(&small, SIGMA);
+    let mut blurred = imageops::crop_imm(&wide, margin, margin, SIDE, SIDE).to_image();
     // GPUI draws BGRA.
     for pixel in blurred.pixels_mut() {
         pixel.0.swap(0, 2);

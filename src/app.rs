@@ -5562,39 +5562,16 @@ impl YtmApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            // The playing song keeps its mark, which gives way to pause on hover;
-                            // the others show play on hover.
-                            .when(!is_current, |d| d.invisible().group_hover("song-cell", |d| d.visible()))
-                            .child(if is_current {
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size_full()
-                                    .child(div().group_hover("song-cell", |d| d.invisible()).child(playing_bars(state == TileState::Playing, 16.)))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .size_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .invisible()
-                                            .group_hover("song-cell", |d| d.visible())
-                                            .child(
-                                                Icon::empty()
-                                                    .path(if state == TileState::Playing { "app/pause.svg" } else { "app/play.svg" })
-                                                    .size_4()
-                                                    .text_color(rgb(0xffffff)),
-                                            ),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                Icon::empty().path("app/play.svg").size_4().text_color(rgb(0xffffff)).into_any_element()
-                            }),
+                            // On hover: pause on the playing song, play on the others. The playing
+                            // song's bars sit at the end of the row, where the others show their length.
+                            .invisible()
+                            .group_hover("song-cell", |d| d.visible())
+                            .child(
+                                Icon::empty()
+                                    .path(if state == TileState::Playing { "app/pause.svg" } else { "app/play.svg" })
+                                    .size_4()
+                                    .text_color(rgb(0xffffff)),
+                            ),
                     ),
             )
             .child(
@@ -5613,7 +5590,14 @@ impl YtmApp {
                     )
                     .child(self.render_artist_links(&format!("cell-{shelf_ix}-{ix}"), track, cx)),
             )
-            .children(track.duration.clone().map(song_length))
+            // The song's length, or the playing bars in its place on the current song.
+            .map(|d| {
+                if is_current {
+                    d.child(div().flex_none().child(playing_bars(state == TileState::Playing, 16.)))
+                } else {
+                    d.children(track.duration.clone().map(song_length))
+                }
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.tile_state(&video_id) != TileState::Idle {
                     this.toggle(cx);
@@ -5963,7 +5947,7 @@ impl YtmApp {
                 let (t, status) = (track.clone(), rating);
                 menu = menu.separator().item(item(
                     if status == Some(LikeStatus::Like) { i18n::t("Gefällt mir entfernen") } else { i18n::t("Gefällt mir") },
-                    Lucide::Heart,
+                    Lucide::ThumbsUp,
                     Rc::new(move |this, _, cx| {
                         let next = if status == Some(LikeStatus::Like) { LikeStatus::Indifferent } else { LikeStatus::Like };
                         this.rate(t.clone(), next, cx)
@@ -6180,19 +6164,26 @@ impl YtmApp {
                     )
                     .child(div().text_xs().truncate().text_color(p::muted()).child(track.artists.clone())),
             )
-            .children(track.duration.clone().map(song_length))
+            // One slot at the end: the song's length, the playing bars instead of it on the
+            // current song, and the remove button over it on hover.
             .child(
                 div()
+                    .relative()
                     .flex_none()
-                    .w(px(28.))
+                    .min_w(px(28.))
+                    .h_full()
                     .flex()
+                    .items_center()
                     .justify_end()
                     .map(|d| {
                         if is_current {
                             d.child(playing_bars(!self.player.paused, 16.))
                         } else {
-                            d.child(
-                                div().invisible().group_hover("queue-row", |d| d.visible()).child(
+                            d.children(
+                                track.duration.clone().map(|t| div().group_hover("queue-row", |d| d.invisible()).child(song_length(t))),
+                            )
+                            .child(
+                                div().absolute().right_0().invisible().group_hover("queue-row", |d| d.visible()).child(
                                     Button::new(("queue-remove", ix))
                                         .ghost()
                                         .xsmall()
@@ -6233,7 +6224,7 @@ impl YtmApp {
                     .child(
                         div()
                             .flex()
-                            .items_baseline()
+                            .items_center()
                             .gap_2()
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p::text()).child(i18n::t("Warteschlange")))
                             .child(div().text_xs().text_color(p::faint()).child(tr!("{upcoming} als Nächstes", "{upcoming} up next"))),
@@ -6805,7 +6796,7 @@ impl YtmApp {
                         }
                     }),
             )
-            // The heart likes the song in one click; disliking and sharing are in the "…" menu.
+            // The thumb likes the song in one click; disliking and sharing are in the "…" menu.
             .when(has_track && self.signed_in && !self.player.ad, |d| {
                 let liked = self.like == Some(LikeStatus::Like);
                 d.child(
@@ -6820,7 +6811,7 @@ impl YtmApp {
                         .cursor_pointer()
                         .text_color(if liked { p::accent() } else { p::muted() })
                         .hover(move |d| if liked { d.bg(p::hover()) } else { d.bg(p::hover()).text_color(p::text()) })
-                        .child(Icon::empty().path(if liked { "app/heart-filled.svg" } else { "app/heart.svg" }).size(px(16.)))
+                        .child(Icon::new(Lucide::ThumbsUp).size(px(16.)))
                         .tooltip(move |window, cx| {
                             Tooltip::new(if liked { i18n::t("Gefällt mir entfernen") } else { i18n::t("Gefällt mir") }).build(window, cx)
                         })
@@ -7009,11 +7000,7 @@ impl YtmApp {
                         Button::new("fs-like")
                             .ghost()
                             .small()
-                            .icon(
-                                Icon::empty()
-                                    .path(if liked { "app/heart-filled.svg" } else { "app/heart.svg" })
-                                    .when(liked, |i| i.text_color(p::accent())),
-                            )
+                            .icon(Icon::new(Lucide::ThumbsUp).when(liked, |i| i.text_color(p::accent())))
                             .tooltip(if liked { i18n::t("Gefällt mir entfernen") } else { i18n::t("Gefällt mir") })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_like(cx))),
                     )
@@ -7062,15 +7049,18 @@ impl YtmApp {
 
         // An open panel runs the full height on the right, as in the main window; the player
         // stays centered in the room left of it.
+        // Its rows and scroll fades are square: they stop a corner's radius above the bottom,
+        // so they cannot poke out past the rounded corners.
         let side = self.side_panel.map(|panel| {
             div()
                 .flex_none()
                 .h_full()
+                .pb(px(CARD_RADIUS))
                 .rounded(px(CARD_RADIUS))
                 .overflow_hidden()
-                .bg(p::with_alpha(p::bg(), 0xe0))
+                .bg(p::bg())
                 .border_1()
-                .border_color(p::border())
+                .border_color(p::glass_border())
                 .child(match panel {
                     SidePanel::Queue => self.render_queue(cx).into_any_element(),
                     SidePanel::Lyrics => self.render_lyrics(cx).into_any_element(),
@@ -7114,11 +7104,10 @@ impl YtmApp {
                     .left_0()
                     .size_full()
                     .flex()
-                    .gap_6()
-                    .pt(px(56.))
-                    .pb_6()
-                    .px_6()
-                    .child(div().flex().flex_1().min_w_0().items_center().justify_center().child(info))
+                    .gap_2()
+                    // The same inset as the cards of the main window, on every side.
+                    .p_2()
+                    .child(div().flex().flex_1().min_w_0().items_center().justify_center().pt(px(48.)).pb_6().child(info))
                     .children(side),
             )
             .child(
