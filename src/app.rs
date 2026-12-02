@@ -21,6 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{Easing as TransformEasing, TimedTransformation};
 use gpui_kit::component::Disableable as _;
 use serde_json::Value;
 
@@ -373,6 +374,13 @@ pub struct YtmApp {
     fullscreen: bool,
     /// The width of the content card at the last frame.
     content_width: Rc<Cell<f32>>,
+    /// The content's width with no panel open and the sidebar expanded, measured with the
+    /// layout of the same frame (see `width_slack`): what the library's tiles are sized for.
+    content_reference: Rc<Cell<f32>>,
+    /// Song lengths looked up for songs whose list did not carry one (home shelves, Related),
+    /// by video id; and the ids asked for, so each is asked once.
+    durations: Rc<RefCell<HashMap<String, String>>>,
+    durations_asked: Rc<RefCell<std::collections::HashSet<String>>>,
     queue_scroll: UniformListScrollHandle,
     /// The sidebar's playlists, for the fades at its edges.
     sidebar_scroll: ScrollHandle,
@@ -650,6 +658,9 @@ impl YtmApp {
             side_panel: None,
             fullscreen: false,
             content_width: Rc::new(Cell::new(900.)),
+            content_reference: Rc::new(Cell::new(0.)),
+            durations: Rc::new(RefCell::new(HashMap::new())),
+            durations_asked: Rc::new(RefCell::new(std::collections::HashSet::new())),
             queue_scroll: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             fades_shown: RefCell::new(Default::default()),
@@ -1179,6 +1190,13 @@ impl YtmApp {
                 }
                 if first_load {
                     if let Some(query) = self.selftest.clone() {
+                        // For screenshots of a panel: YTM_SELFTEST_PANEL=queue, lyrics or related.
+                        self.side_panel = match std::env::var("YTM_SELFTEST_PANEL").as_deref() {
+                            Ok("queue") => Some(SidePanel::Queue),
+                            Ok("lyrics") => Some(SidePanel::Lyrics),
+                            Ok("related") => Some(SidePanel::Related),
+                            _ => None,
+                        };
                         self.player.volume = 0;
                         self.bridge.update(cx, |b, cx| b.set_muted(true, cx));
                         cx.spawn(async move |this, cx| loop {
@@ -1237,6 +1255,8 @@ impl YtmApp {
                     log::info!("selftest: jumping to {target:.0}s to test the next song");
                     self.bridge.update(cx, |b, cx| b.seek(target, cx));
                 }
+                let before = self.player.clone();
+                let line_before = self.synced_line;
                 self.player = state.clone();
                 // Paused while it loaded: the page starts the song anyway, so stop it again.
                 if self.pause_on_load && self.song_loaded() && !state.ad {
@@ -1270,6 +1290,20 @@ impl YtmApp {
                 self.report_to_discord();
                 self.follow_synced_line(cx);
                 self.update_taskbar();
+                // The page reports about four times a second; the screen shows whole seconds.
+                // Redraw only when something shown changes, not for every report.
+                let now = &self.player;
+                let shown_changed = before.video_id != now.video_id
+                    || before.paused != now.paused
+                    || before.buffering != now.buffering
+                    || before.ad != now.ad
+                    || before.volume != now.volume
+                    || (before.duration - now.duration).abs() > 0.5
+                    || before.time.floor() != now.time.floor()
+                    || line_before != self.synced_line;
+                if !shown_changed {
+                    return;
+                }
             }
             BridgeEvent::Notice(text) => self.show_notice(format!("YouTube Music: {text}"), cx),
             BridgeEvent::Ended if self.resume_at.is_some() => {}
@@ -5373,8 +5407,8 @@ impl YtmApp {
         let handle = self.shelf_scroll(shelf_ix);
         let (can_back, can_forward) = self.shelf_can_page(shelf_ix);
 
-        let width = self.shelf_widths.borrow().get(&shelf_ix).copied().unwrap_or(0.);
-        let sizing = if width > 0. { width + self.width_slack() } else { 0. };
+        // The width the tiles are sized for, measured with the layout it was measured in.
+        let sizing = self.shelf_widths.borrow().get(&shelf_ix).copied().unwrap_or(0.);
         let song_grid = only == Some(TileKind::Song) && tracks.len() >= 6;
         let step = if song_grid { song_column_width(sizing) } else { fitted_cover(sizing) + TILE_PADDING } + SHELF_GAP;
         self.keep_shelf_aligned(shelf_ix, step);
@@ -5395,11 +5429,15 @@ impl YtmApp {
                 .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                 .into_any_element()
         };
-        // Measures the carousel; when its width changes, the next frame fits the tiles to it.
+        // Measures the carousel and stores the width its tiles are sized for: its own width
+        // plus what an open panel or a collapsed sidebar adds or takes away, both of this
+        // frame's layout. Opening a panel changes both alike, so nothing has to be fitted
+        // again and no frame shows the tiles at a passing size.
         let widths = self.shelf_widths.clone();
+        let slack = self.width_slack();
         let measure = canvas(
             move |bounds, window, _| {
-                let measured = bounds.size.width.as_f32();
+                let measured = bounds.size.width.as_f32() + slack;
                 let known = widths.borrow_mut().insert(shelf_ix, measured);
                 if known.is_none_or(|w| (w - measured).abs() > 0.5) {
                     // A refresh while drawing is dropped, so it waits for the next frame.
@@ -5635,7 +5673,7 @@ impl YtmApp {
                 if is_current {
                     d.child(div().flex_none().child(playing_bars(state == TileState::Playing, 16.)))
                 } else {
-                    d.children(track.duration.clone().map(song_length))
+                    d.children(self.duration_of(track).map(song_length))
                 }
             })
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -5706,7 +5744,9 @@ impl YtmApp {
                 // Tiles are sized to fill the content's full width exactly; with a panel open or
                 // the sidebar collapsed they keep that size and fewer or more fit in a row.
                 let width = self.content_width.get() - 64.;
-                let tile_width = fit_whole(width + self.width_slack(), TILE_COVER + TILE_PADDING).unwrap_or(TILE_COVER + TILE_PADDING);
+                let reference = self.content_reference.get() - 64.;
+                let tile_width = fit_whole(if reference > 0. { reference } else { width }, TILE_COVER + TILE_PADDING)
+                    .unwrap_or(TILE_COVER + TILE_PADDING);
                 div()
                     .flex()
                     .flex_col()
@@ -6181,6 +6221,45 @@ impl YtmApp {
     }
 
     /// One queue entry. Songs already played are dimmed; the current one is marked.
+    /// A song's length: from its list, or looked up (see `ask_durations`).
+    fn duration_of(&self, track: &Track) -> Option<String> {
+        track.duration.clone().or_else(|| self.durations.borrow().get(&track.video_id).cloned())
+    }
+
+    /// Looks up the lengths of songs that came without one, fifty to a request, through the
+    /// endpoint YouTube Music fills its own queue from. Each song is asked for once.
+    fn ask_durations<'a>(&self, tracks: impl Iterator<Item = &'a Track>, cx: &mut Context<Self>) {
+        let missing: Vec<String> = {
+            let known = self.durations.borrow();
+            let mut asked = self.durations_asked.borrow_mut();
+            tracks
+                .filter(|t| t.duration.is_none() && !known.contains_key(&t.video_id))
+                .filter(|t| asked.insert(t.video_id.clone()))
+                .map(|t| t.video_id.clone())
+                .collect()
+        };
+        for ids in missing.chunks(50) {
+            let request = self.bridge.update(cx, |b, cx| b.call("music/get_queue", serde_json::json!({ "videoIds": ids }), cx));
+            let durations = self.durations.clone();
+            cx.spawn(async move |this, cx| {
+                match request.await {
+                    Ok(value) => {
+                        let found = api::parse_next(&value).tracks;
+                        let mut durations = durations.borrow_mut();
+                        for track in found {
+                            if let Some(length) = track.duration {
+                                durations.insert(track.video_id, length);
+                            }
+                        }
+                    }
+                    Err(err) => log::warn!("song lengths: {err:#}"),
+                }
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+        }
+    }
+
     fn render_queue_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(track) = self.queue.get(ix) else { return div().into_any_element() };
         let current = self.queue_index;
@@ -6235,7 +6314,7 @@ impl YtmApp {
                             d.child(playing_bars(!self.player.paused, 16.))
                         } else {
                             d.children(
-                                track.duration.clone().map(|t| div().group_hover("queue-row", |d| d.invisible()).child(song_length(t))),
+                                self.duration_of(track).map(|t| div().group_hover("queue-row", |d| d.invisible()).child(song_length(t))),
                             )
                             .child(
                                 div().absolute().right_0().invisible().group_hover("queue-row", |d| d.visible()).child(
@@ -6260,6 +6339,7 @@ impl YtmApp {
     /// The queue as a virtual list: only the rows in view are built, so a long radio
     /// queue stays smooth while the player updates several times a second.
     fn render_queue(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ask_durations(self.queue.iter(), cx);
         let upcoming = self.queue_index.map_or(self.queue.len(), |i| self.queue.len().saturating_sub(i + 1));
         div()
             .flex()
@@ -6417,6 +6497,7 @@ impl YtmApp {
                 for (shelf_ix, shelf) in related.shelves.iter().enumerate() {
                     let key = 7000 + shelf_ix;
                     let tracks = shelf_tracks(&shelf.items);
+                    self.ask_durations(tracks.iter(), cx);
                     let mut rows: Vec<AnyElement> = (0..tracks.len()).map(|ix| self.render_song_cell(key, &tracks, ix, cx)).collect();
                     for (ix, item) in shelf.items.iter().enumerate() {
                         let ShelfItem::Collection(collection) = item else { continue };
@@ -6425,12 +6506,17 @@ impl YtmApp {
                     if rows.is_empty() {
                         continue;
                     }
+                    // The first shelf ("You might also like") is what the panel's own title
+                    // says already; only the shelves after it are named.
+                    let first = sections.is_empty();
                     sections.push(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().px_1p5().pb_1().text_sm().font_weight(FontWeight::MEDIUM).text_color(p::text()).child(shelf.title.clone()))
+                            .when(!first, |d| {
+                                d.child(div().px_1p5().pb_1().text_sm().font_weight(FontWeight::MEDIUM).text_color(p::text()).child(shelf.title.clone()))
+                            })
                             .children(rows)
                             .into_any_element(),
                     );
@@ -6478,7 +6564,7 @@ impl YtmApp {
                     .text_color(p::text())
                     .child(i18n::t("Ähnliches")),
             )
-            .child(div().id("related-scroll").flex_1().min_h_0().overflow_y_scrollbar().px_2().pb_6().child(body))
+            .child(div().id("related-scroll").flex_1().min_h_0().overflow_y_scrollbar().px_2().pb_2().child(body))
     }
 
     /// A playlist, album or artist in the "Related" panel: a compact row that opens its page.
@@ -7248,11 +7334,16 @@ impl Render for YtmApp {
                             .child(div().relative().flex().flex_col().size_full().child(self.render_content(cx)))
                             .child({
                                 let width = self.content_width.clone();
+                                let reference = self.content_reference.clone();
+                                let slack = self.width_slack();
                                 let entity = cx.entity().downgrade();
                                 canvas(
                                     move |bounds, window, _| {
                                         let measured = f32::from(bounds.size.width);
-                                        if (width.get() - measured).abs() > 1. {
+                                        let wide = measured + slack;
+                                        let reference_moved = (reference.get() - wide).abs() > 1.;
+                                        reference.set(wide);
+                                        if (width.get() - measured).abs() > 1. || reference_moved {
                                             width.set(measured);
                                             // Lay out again with the new width on the next frame.
                                             let entity = entity.clone();
@@ -7404,31 +7495,40 @@ fn playing_bars(playing: bool, height: f32) -> AnyElement {
 }
 
 /// The playing sign in another color, for where it sits on the accent.
+///
+/// The bars move on the GPU: each is an SVG stretched up and down by a timed transformation,
+/// which GPUI plays without rebuilding the app. An element animation would redraw the whole
+/// app for every frame for as long as a song plays.
 fn playing_bars_in(playing: bool, height: f32, color: Rgba) -> AnyElement {
     let bar_width = (height / 6.).max(2.);
-    div()
-        .flex()
-        .items_end()
-        .gap(px(bar_width * 0.6))
-        .h(px(height))
-        .children((0..4).map(|ix| {
-            let bar = div().w(px(bar_width)).rounded(px(bar_width / 2.)).bg(color);
-            if !playing {
-                return bar.h(px(bar_width)).opacity(0.7).into_any_element();
-            }
-            bar.with_animation(
-                ElementId::NamedInteger("playing-bar".into(), ix as u64),
-                Animation::new(Duration::from_millis(900 + ix as u64 * 130)).repeat(),
-                move |bar, t| {
-                    // Up and down once per cycle, offset per bar.
-                    let phase = (t + ix as f32 * 0.23) * std::f32::consts::TAU;
-                    let level = 0.25 + 0.75 * (0.5 - 0.5 * phase.cos());
-                    bar.h(px(height * level))
-                },
+    let row = div().flex().items_end().gap(px(bar_width * 0.6)).h(px(height));
+    if !playing {
+        let rest = |_| div().w(px(bar_width)).h(px(bar_width)).rounded(px(bar_width / 2.)).bg(color).opacity(0.7);
+        return row.children((0..4).map(rest)).into_any_element();
+    }
+    // A bar spans the full height and is squeezed toward its foot: scaled about its middle,
+    // then moved down by what the scaling took off below.
+    const LOW: f32 = 0.25;
+    let low = Transformation::default()
+        .with_scaling(size(1., LOW))
+        .with_translation(point(px(0.), px(height * (1. - LOW) / 2.)));
+    row.children((0..4u64).map(|ix| {
+        svg()
+            .path("app/level-bar.svg")
+            .w(px(bar_width))
+            .h(px(height))
+            .flex_none()
+            .text_color(color)
+            .with_timed_transformation(
+                // Each bar at its own pace, so they never move in step.
+                TimedTransformation::new(Duration::from_millis(450 + ix * 65))
+                    .from(low)
+                    .to(Transformation::default())
+                    .with_easing(TransformEasing::EaseInOut)
+                    .alternate(),
             )
-            .into_any_element()
-        }))
-        .into_any_element()
+    }))
+    .into_any_element()
 }
 
 /// Whether a scroll area has content hidden above and below.

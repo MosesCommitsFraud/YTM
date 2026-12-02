@@ -69,6 +69,8 @@ const APP_ICONS: &[(&str, &[u8])] = &[
     ("app/heart-filled.svg", include_bytes!("../assets/icons/heart-filled.svg")),
     // The outside of a rounded corner, laid over card corners (see `card_corners` in app.rs).
     ("app/corner.svg", include_bytes!("../assets/icons/corner.svg")),
+    // One bar of the playing sign, which the GPU stretches (see `playing_bars_in` in app.rs).
+    ("app/level-bar.svg", include_bytes!("../assets/icons/level-bar.svg")),
 ];
 
 pub struct AppAssets;
